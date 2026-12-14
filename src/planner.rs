@@ -341,6 +341,68 @@ where
     emit(RunnerEvent::Finished(summary));
 }
 
+/// Reintenta un único paquete fallido (en AUR usa `--rebuild` para limpiar caché de compilación).
+pub async fn retry_single_package<F>(pkg: &PackageUpdate, emit: &F) -> Result<(), String>
+where
+    F: Fn(RunnerEvent) + Send + Sync,
+{
+    emit(RunnerEvent::LogLine(format!(
+        "\n↻ Reintentando '{}' ({})...",
+        pkg.name, pkg.source
+    )));
+    match pkg.source {
+        Source::Pacman => {
+            let args = vec![
+                "pacman".to_string(),
+                "-S".to_string(),
+                "--needed".to_string(),
+                "--noconfirm".to_string(),
+                pkg.name.clone(),
+            ];
+            run_streaming("pkexec", &args, emit).await
+        }
+        Source::Aur => {
+            let args = vec![
+                "-S".to_string(),
+                "--rebuild".to_string(),
+                "--noconfirm".to_string(),
+                pkg.name.clone(),
+            ];
+            run_streaming("yay", &args, emit).await
+        }
+        Source::Flatpak => {
+            let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
+            run_streaming("flatpak", &args, emit).await
+        }
+    }
+}
+
+/// Desinstala un paquete del sistema (pacman -Rns para Pacman/AUR o flatpak uninstall para Flatpak).
+pub async fn uninstall_package<F>(pkg: &PackageUpdate, emit: &F) -> Result<(), String>
+where
+    F: Fn(RunnerEvent) + Send + Sync,
+{
+    emit(RunnerEvent::LogLine(format!(
+        "\n🗑 Desinstalando '{}' ({})...",
+        pkg.name, pkg.source
+    )));
+    match pkg.source {
+        Source::Pacman | Source::Aur => {
+            let args = vec![
+                "pacman".to_string(),
+                "-Rns".to_string(),
+                "--noconfirm".to_string(),
+                pkg.name.clone(),
+            ];
+            run_streaming("pkexec", &args, emit).await
+        }
+        Source::Flatpak => {
+            let args = vec!["uninstall".to_string(), "-y".to_string(), pkg.name.clone()];
+            run_streaming("flatpak", &args, emit).await
+        }
+    }
+}
+
 async fn run_streaming<F>(program: &str, args: &[String], emit: &F) -> Result<(), String>
 where
     F: Fn(RunnerEvent) + Send + Sync,

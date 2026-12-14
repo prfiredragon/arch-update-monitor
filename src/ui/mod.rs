@@ -1,3 +1,4 @@
+pub mod failed_row;
 pub mod package_row;
 
 use relm4::adw;
@@ -5,9 +6,12 @@ use relm4::adw::prelude::*;
 use relm4::factory::FactoryVecDeque;
 use relm4::prelude::*;
 
+use crate::config::AppConfig;
 use crate::managers;
-use crate::models::{ManagerStatus, PackageUpdate, ScanResult};
+use crate::models::{ManagerStatus, PackageUpdate, ScanResult, WarningKind};
 use crate::planner::{self, ExecutionSummary, RunnerEvent};
+use crate::self_update::{self, ReleaseInfo};
+use crate::ui::failed_row::{FailedRow, FailedRowOutput};
 use crate::ui::package_row::{PackageRow, PackageRowInput, PackageRowOutput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,13 +24,16 @@ enum ViewMode {
 pub struct App {
     mode: ViewMode,
     scanning: bool,
+    config: AppConfig,
     status: ManagerStatus,
     errors: Vec<String>,
     packages: FactoryVecDeque<PackageRow>,
+    failed_packages: FactoryVecDeque<FailedRow>,
     phase_title: String,
     progress_fraction: f64,
     log_buffer: gtk::TextBuffer,
     summary: ExecutionSummary,
+    new_release: Option<ReleaseInfo>,
 }
 
 #[derive(Debug)]
@@ -37,12 +44,21 @@ pub enum AppMsg {
     DeselectAll,
     UpdateSelected,
     BackToList,
+    RetryFailed(DynamicIndex),
+    BlockFailed(DynamicIndex),
+    UninstallFailed(DynamicIndex),
 }
 
 #[derive(Debug)]
 pub enum AppCmd {
     ScanCompleted(ScanResult),
+    ReleaseChecked(Option<ReleaseInfo>),
     Runner(RunnerEvent),
+    SingleActionDone {
+        pkg_name: String,
+        action: &'static str,
+        result: Result<(), String>,
+    },
 }
 
 impl App {
@@ -88,6 +104,14 @@ impl App {
         self.log_buffer.insert(&mut end, line);
         self.log_buffer.insert(&mut end, "\n");
     }
+
+    fn remove_failed_by_name(&mut self, name: &str) {
+        let mut guard = self.failed_packages.guard();
+        let pos = guard.iter().position(|r| r.failed.package.name == name);
+        if let Some(pos) = pos {
+            guard.remove(pos);
+        }
+    }
 }
 
 #[relm4::component(pub)]
@@ -100,8 +124,8 @@ impl Component for App {
     view! {
         adw::ApplicationWindow {
             set_title: Some("Update Monitor"),
-            set_default_width: 800,
-            set_default_height: 620,
+            set_default_width: 820,
+            set_default_height: 640,
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
@@ -144,7 +168,28 @@ impl Component for App {
                     set_orientation: gtk::Orientation::Vertical,
                     set_vexpand: true,
 
-                    // Banner de errores
+                    gtk::Box {
+                        #[watch]
+                        set_visible: model.new_release.is_some(),
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_margin_top: 8,
+
+                        gtk::Label {
+                            #[watch]
+                            set_label: &model
+                                .new_release
+                                .as_ref()
+                                .map(|r| format!("⬆ Nueva versión de Update Monitor disponible: v{} ({})", r.version, r.html_url))
+                                .unwrap_or_default(),
+                            set_wrap: true,
+                            set_selectable: true,
+                            set_halign: gtk::Align::Start,
+                            add_css_class: "accent",
+                            add_css_class: "caption",
+                        },
+                    },
+
                     gtk::Box {
                         #[watch]
                         set_visible: !model.errors.is_empty(),
@@ -161,7 +206,6 @@ impl Component for App {
                         },
                     },
 
-                    // Barra superior con gestores detectados y selección
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 8,
@@ -200,7 +244,6 @@ impl Component for App {
                         set_orientation: gtk::Orientation::Horizontal,
                     },
 
-                    // Estado: cargando
                     gtk::Box {
                         #[watch]
                         set_visible: model.scanning,
@@ -221,7 +264,6 @@ impl Component for App {
                         },
                     },
 
-                    // Estado: sin actualizaciones
                     adw::StatusPage {
                         #[watch]
                         set_visible: !model.scanning && model.packages.is_empty(),
@@ -231,7 +273,6 @@ impl Component for App {
                         set_description: Some("No se encontraron actualizaciones pendientes."),
                     },
 
-                    // Estado: lista de paquetes
                     gtk::ScrolledWindow {
                         #[watch]
                         set_visible: !model.scanning && !model.packages.is_empty(),
@@ -247,7 +288,7 @@ impl Component for App {
                     },
                 },
 
-                // ==================== VISTA: PROGRESO Y LOGS EN VIVO ====================
+                // ==================== VISTA: PROGRESO, LOGS Y FALLOS ====================
                 gtk::Box {
                     #[watch]
                     set_visible: model.mode != ViewMode::List,
@@ -269,23 +310,25 @@ impl Component for App {
                         set_show_text: true,
                     },
 
-                    // Resumen de fallos al finalizar (en el Paso 3 añadiremos botones de acción aquí)
-                    gtk::Label {
+                    // Panel interactivo de paquetes fallidos (Reintentar / Bloquear / Desinstalar)
+                    gtk::Box {
                         #[watch]
-                        set_visible: model.mode == ViewMode::Finished && !model.summary.failed.is_empty(),
-                        #[watch]
-                        set_label: &format!(
-                            "⚠ {} paquete(s) fallaron tras el reintento final: {}",
-                            model.summary.failed.len(),
-                            model.summary.failed
-                                .iter()
-                                .map(|f| f.package.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                        set_halign: gtk::Align::Start,
-                        set_wrap: true,
-                        add_css_class: "error",
+                        set_visible: model.mode == ViewMode::Finished && !model.failed_packages.is_empty(),
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+
+                        gtk::Label {
+                            set_label: "Paquetes que fallaron — elige una acción:",
+                            set_halign: gtk::Align::Start,
+                            add_css_class: "heading",
+                            add_css_class: "error",
+                        },
+
+                        #[local_ref]
+                        failed_list -> gtk::ListBox {
+                            set_selection_mode: gtk::SelectionMode::None,
+                            add_css_class: "boxed-list",
+                        },
                     },
 
                     gtk::ScrolledWindow {
@@ -320,22 +363,37 @@ impl Component for App {
                 PackageRowOutput::Toggled(idx, active) => AppMsg::TogglePackage(idx, active),
             });
 
+        let failed_packages = FactoryVecDeque::builder()
+            .launch(gtk::ListBox::default())
+            .forward(sender.input_sender(), |output| match output {
+                FailedRowOutput::Retry(idx) => AppMsg::RetryFailed(idx),
+                FailedRowOutput::Block(idx) => AppMsg::BlockFailed(idx),
+                FailedRowOutput::Uninstall(idx) => AppMsg::UninstallFailed(idx),
+            });
+
         let model = App {
             mode: ViewMode::List,
             scanning: false,
+            config: AppConfig::load(),
             status: managers::detect_managers(),
             errors: Vec::new(),
             packages,
+            failed_packages,
             phase_title: String::new(),
             progress_fraction: 0.0,
             log_buffer: gtk::TextBuffer::new(None),
             summary: ExecutionSummary::default(),
+            new_release: None,
         };
 
         let package_list = model.packages.widget();
+        let failed_list = model.failed_packages.widget();
         let widgets = view_output!();
 
         sender.input(AppMsg::Refresh);
+        sender.oneshot_command(async {
+            AppCmd::ReleaseChecked(self_update::check_latest_release().await)
+        });
 
         ComponentParts { model, widgets }
     }
@@ -345,6 +403,7 @@ impl Component for App {
             AppMsg::Refresh => {
                 self.scanning = true;
                 self.errors.clear();
+                self.config = AppConfig::load();
                 sender.oneshot_command(async {
                     let result = managers::scan_all().await;
                     AppCmd::ScanCompleted(result)
@@ -371,6 +430,7 @@ impl Component for App {
                 self.mode = ViewMode::Updating;
                 self.progress_fraction = 0.0;
                 self.summary = ExecutionSummary::default();
+                self.failed_packages.guard().clear();
                 self.log_buffer.set_text("");
                 self.phase_title = format!("Preparando {} fase(s)...", phases.len());
 
@@ -396,6 +456,72 @@ impl Component for App {
                 self.mode = ViewMode::List;
                 sender.input(AppMsg::Refresh);
             }
+            AppMsg::RetryFailed(idx) => {
+                let Some(pkg) = self
+                    .failed_packages
+                    .get(idx.current_index())
+                    .map(|r| r.failed.package.clone())
+                else {
+                    return;
+                };
+                self.mode = ViewMode::Updating;
+                self.phase_title = format!("Reintentando {}...", pkg.name);
+                sender.command(move |out, _shutdown| async move {
+                    let out_clone = out.clone();
+                    let res = planner::retry_single_package(&pkg, &move |ev| {
+                        let _ = out_clone.send(AppCmd::Runner(ev));
+                    })
+                    .await;
+                    let _ = out.send(AppCmd::SingleActionDone {
+                        pkg_name: pkg.name,
+                        action: "Reintento",
+                        result: res,
+                    });
+                });
+            }
+            AppMsg::BlockFailed(idx) => {
+                let Some(name) = self
+                    .failed_packages
+                    .get(idx.current_index())
+                    .map(|r| r.failed.package.name.clone())
+                else {
+                    return;
+                };
+                match self.config.block(&name) {
+                    Ok(()) => {
+                        self.append_log(&format!(
+                            "🚫 Paquete '{name}' bloqueado en configuración (no se seleccionará automáticamente)."
+                        ));
+                        self.remove_failed_by_name(&name);
+                    }
+                    Err(e) => {
+                        self.append_log(&format!("⚠ Error guardando bloqueo para '{name}': {e}"));
+                    }
+                }
+            }
+            AppMsg::UninstallFailed(idx) => {
+                let Some(pkg) = self
+                    .failed_packages
+                    .get(idx.current_index())
+                    .map(|r| r.failed.package.clone())
+                else {
+                    return;
+                };
+                self.mode = ViewMode::Updating;
+                self.phase_title = format!("Desinstalando {}...", pkg.name);
+                sender.command(move |out, _shutdown| async move {
+                    let out_clone = out.clone();
+                    let res = planner::uninstall_package(&pkg, &move |ev| {
+                        let _ = out_clone.send(AppCmd::Runner(ev));
+                    })
+                    .await;
+                    let _ = out.send(AppCmd::SingleActionDone {
+                        pkg_name: pkg.name,
+                        action: "Desinstalación",
+                        result: res,
+                    });
+                });
+            }
         }
     }
 
@@ -413,9 +539,18 @@ impl Component for App {
 
                 let mut guard = self.packages.guard();
                 guard.clear();
-                for update in result.updates {
+                for mut update in result.updates {
+                    if self.config.is_blocked(&update.name) {
+                        update.selected = false;
+                        update.warnings.push(WarningKind::Notice(
+                            "Bloqueado por el usuario".to_string(),
+                        ));
+                    }
                     guard.push_back(update);
                 }
+            }
+            AppCmd::ReleaseChecked(release) => {
+                self.new_release = release;
             }
             AppCmd::Runner(event) => match event {
                 RunnerEvent::PhaseStarted {
@@ -438,10 +573,35 @@ impl Component for App {
                         summary.succeeded.len(),
                         summary.failed.len()
                     );
+                    {
+                        let mut guard = self.failed_packages.guard();
+                        guard.clear();
+                        for failed in &summary.failed {
+                            guard.push_back(failed.clone());
+                        }
+                    }
                     self.summary = summary;
                     self.mode = ViewMode::Finished;
                 }
             },
+            AppCmd::SingleActionDone {
+                pkg_name,
+                action,
+                result,
+            } => {
+                self.mode = ViewMode::Finished;
+                match result {
+                    Ok(()) => {
+                        self.append_log(&format!("✔ {action} de '{pkg_name}' completado."));
+                        self.remove_failed_by_name(&pkg_name);
+                        self.phase_title = format!("{action} completado: {pkg_name}");
+                    }
+                    Err(err) => {
+                        self.append_log(&format!("✖ Falló {action} de '{pkg_name}': {err}"));
+                        self.phase_title = format!("Error en {action}: {pkg_name}");
+                    }
+                }
+            }
         }
     }
 }
