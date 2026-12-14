@@ -5,6 +5,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::i18n::tr;
 use crate::planner::RunnerEvent;
 
 const REPO_API_URL: &str =
@@ -66,11 +67,8 @@ pub async fn check_latest_release() -> Option<ReleaseInfo> {
 }
 
 fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Vec<u32> {
-        v.split('.')
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
-    };
+    let parse =
+        |v: &str| -> Vec<u32> { v.split('.').filter_map(|p| p.parse::<u32>().ok()).collect() };
     parse(latest) > parse(current)
 }
 
@@ -147,16 +145,36 @@ where
         .map_err(|e| format!("Error esperando la actualización: {e}"))?;
 
     if status.success() {
-        emit(RunnerEvent::LogLine(
-            "\n✔ Actualización instalada. Cierra y vuelve a abrir Update Monitor para usar la nueva versión.".to_string(),
-        ));
+        emit(RunnerEvent::LogLine(format!(
+            "\n✔ {}",
+            tr(
+                "Actualización instalada. Cierra y vuelve a abrir Arch Update Monitor para usar la nueva versión.",
+                "Update installed. Close and reopen Arch Update Monitor to use the new version.",
+            )
+        )));
         Ok(())
     } else {
         let code = status.code().unwrap_or(-1);
         if last_line.is_empty() {
-            Err(format!("Falló con código {code}"))
+            Err(format!(
+                "{} {code}",
+                tr("Falló con código", "Failed with code")
+            ))
         } else {
-            Err(format!("Código {code}: {last_line}"))
+            Err(format!("{} {code}: {last_line}", tr("Código", "Code")))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_newer;
+
+    #[test]
+    fn compares_semver_properly() {
+        assert!(is_newer("0.2.1", "0.2.0"));
+        assert!(is_newer("0.10.0", "0.2.9"));
+        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(!is_newer("0.1.9", "0.2.0"));
     }
 }

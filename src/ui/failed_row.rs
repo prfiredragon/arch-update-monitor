@@ -1,6 +1,7 @@
 use relm4::adw::prelude::*;
 use relm4::prelude::*;
 
+use crate::i18n::tr;
 use crate::planner::FailedPackage;
 
 #[derive(Debug)]
@@ -43,7 +44,7 @@ impl FactoryComponent for FailedRow {
                         set_spacing: 8,
 
                         gtk::Label {
-                            set_label: &self.failed.package.name,
+                            set_label: self.failed.package.install_target(),
                             set_halign: gtk::Align::Start,
                             add_css_class: "heading",
                         },
@@ -70,25 +71,34 @@ impl FactoryComponent for FailedRow {
                     set_valign: gtk::Align::Center,
 
                     gtk::Button {
-                        set_label: "Reintentar",
-                        set_tooltip_text: Some("Reintentar instalación (con --rebuild en AUR)"),
+                        set_label: tr("Reintentar", "Retry"),
+                        set_tooltip_text: Some(tr(
+                            "Reintentar instalación (con --rebuild en AUR)",
+                            "Retry installation (with --rebuild on AUR)"
+                        )),
                         connect_clicked[sender, index] => move |_| {
                             sender.output(FailedRowOutput::Retry(index.clone())).ok();
                         }
                     },
 
                     gtk::Button {
-                        set_label: "Bloquear",
-                        set_tooltip_text: Some("Ignorar este paquete en futuras actualizaciones"),
+                        set_label: tr("Bloquear", "Block"),
+                        set_tooltip_text: Some(tr(
+                            "Ignorar este paquete en futuras actualizaciones",
+                            "Ignore this package in future updates"
+                        )),
                         connect_clicked[sender, index] => move |_| {
                             sender.output(FailedRowOutput::Block(index.clone())).ok();
                         }
                     },
 
                     gtk::Button {
-                        set_label: "Desinstalar",
+                        set_label: tr("Desinstalar", "Uninstall"),
                         add_css_class: "destructive-action",
-                        set_tooltip_text: Some("Desinstalar el paquete del sistema"),
+                        set_tooltip_text: Some(tr(
+                            "Desinstalar el paquete del sistema",
+                            "Uninstall package from the system"
+                        )),
                         connect_clicked[sender, index] => move |_| {
                             sender.output(FailedRowOutput::Uninstall(index.clone())).ok();
                         }

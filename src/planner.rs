@@ -6,6 +6,7 @@ use petgraph::graph::DiGraph;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::i18n::tr;
 use crate::models::{PackageUpdate, Source};
 
 #[derive(Debug, Clone)]
@@ -76,7 +77,7 @@ pub fn build_plan(selected: Vec<PackageUpdate>) -> Vec<UpdatePhase> {
 
     if !keyrings.is_empty() {
         phases.push(UpdatePhase {
-            title: "Fase Crítica: Keyrings".to_string(),
+            title: tr("Fase Crítica: Keyrings", "Critical Phase: Keyrings").to_string(),
             source: Source::Pacman,
             packages: keyrings,
         });
@@ -84,7 +85,11 @@ pub fn build_plan(selected: Vec<PackageUpdate>) -> Vec<UpdatePhase> {
 
     if !pacman_pkgs.is_empty() {
         phases.push(UpdatePhase {
-            title: format!("Repositorios Oficiales — Pacman ({})", pacman_pkgs.len()),
+            title: format!(
+                "{} — Pacman ({})",
+                tr("Repositorios Oficiales", "Official Repositories"),
+                pacman_pkgs.len()
+            ),
             source: Source::Pacman,
             packages: pacman_pkgs,
         });
@@ -95,9 +100,15 @@ pub fn build_plan(selected: Vec<PackageUpdate>) -> Vec<UpdatePhase> {
         let total_layers = layers.len();
         for (i, layer) in layers.into_iter().enumerate() {
             let title = if total_layers == 1 {
-                format!("AUR — yay ({})", layer.len())
+                format!("AUR ({})", layer.len())
             } else {
-                format!("AUR — Capa {}/{} ({})", i + 1, total_layers, layer.len())
+                format!(
+                    "AUR — {} {}/{} ({})",
+                    tr("Capa", "Layer"),
+                    i + 1,
+                    total_layers,
+                    layer.len()
+                )
             };
             phases.push(UpdatePhase {
                 title,
@@ -132,18 +143,18 @@ fn build_aur_layers(aur_pkgs: Vec<PackageUpdate>) -> Vec<Vec<PackageUpdate>> {
     }
 
     // Arista: dependencia -> dependiente (la dependencia se instala primero)
-    for (idx, pkg) in aur_pkgs.iter().enumerate() {
+    for pkg in &aur_pkgs {
         let pkg_node = name_to_node[&pkg.name];
         let mut seen = HashSet::new();
         for raw_dep in pkg.depends.iter().chain(pkg.make_depends.iter()) {
             let dep_name = strip_dep_constraint(raw_dep);
-            if dep_name != pkg.name && seen.insert(dep_name.to_string()) {
-                if let Some(&dep_node) = name_to_node.get(dep_name) {
-                    graph.add_edge(dep_node, pkg_node, ());
-                }
+            if dep_name != pkg.name
+                && seen.insert(dep_name.to_string())
+                && let Some(&dep_node) = name_to_node.get(dep_name)
+            {
+                graph.add_edge(dep_node, pkg_node, ());
             }
         }
-        let _ = idx;
     }
 
     let Ok(sorted_nodes) = toposort(&graph, None) else {
@@ -181,7 +192,7 @@ fn build_aur_layers(aur_pkgs: Vec<PackageUpdate>) -> Vec<Vec<PackageUpdate>> {
     layers.into_iter().filter(|l| !l.is_empty()).collect()
 }
 
-/// Valida la contraseña de sudo y refresca el timestamp de sudo para que `yay` y `pacman`
+/// Valida la contraseña de sudo y refresca el timestamp de sudo para que `yay`/`paru` y `pacman`
 /// no pidan contraseña interactiva en TTY.
 pub async fn validate_sudo(password: &str) -> Result<(), String> {
     let mut child = Command::new("sudo")
@@ -190,22 +201,33 @@ pub async fn validate_sudo(password: &str) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("No se pudo ejecutar sudo: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                tr("No se pudo ejecutar sudo", "Failed to run sudo")
+            )
+        })?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(format!("{password}\n").as_bytes()).await;
         let _ = stdin.flush().await;
     }
 
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("Error verificando sudo: {e}"))?;
+    let output = child.wait_with_output().await.map_err(|e| {
+        format!(
+            "{}: {e}",
+            tr("Error verificando sudo", "Error verifying sudo")
+        )
+    })?;
 
     if output.status.success() {
         Ok(())
     } else {
-        Err("Contraseña de sudo incorrecta o usuario sin permisos.".to_string())
+        Err(tr(
+            "Contraseña de sudo incorrecta o usuario sin permisos.",
+            "Incorrect sudo password or insufficient privileges.",
+        )
+        .to_string())
     }
 }
 
@@ -253,22 +275,24 @@ pub async fn execute_plan<F>(
                     Ok(()) => summary.succeeded.extend(phase.packages),
                     Err(err) => {
                         emit(RunnerEvent::LogLine(format!(
-                            "⚠ Falló el lote de Pacman ({err}). Se diferirán al final para reintento individual."
+                            "⚠ {} ({err}).",
+                            tr(
+                                "Falló el lote de Pacman; se reintentará al final",
+                                "Pacman batch failed; deferring to final retry"
+                            )
                         )));
                         deferred.extend(phase.packages);
                     }
                 }
             }
             Source::Aur => {
-                // Refrescar timestamp de sudo antes de AUR para que yay no pida TTY
+                // Refrescar timestamp de sudo antes de AUR para que yay/paru no pida TTY
                 if let Some(p) = pwd {
                     let _ = validate_sudo(p).await;
                 }
-                // En AUR instalamos paquete por paquete dentro de la capa para aislar fallos
-                // y no abortar el resto de paquetes independientes.
                 for pkg in phase.packages {
                     emit(RunnerEvent::LogLine(format!(
-                        "\n→ Instalando desde AUR: {}",
+                        "\n→ AUR ({aur_helper}): {}",
                         pkg.name
                     )));
                     let args = vec![
@@ -281,8 +305,9 @@ pub async fn execute_plan<F>(
                         Ok(()) => summary.succeeded.push(pkg),
                         Err(err) => {
                             emit(RunnerEvent::LogLine(format!(
-                                "⚠ Falló '{}' ({err}). Marcado para reintentar al final.",
-                                pkg.name
+                                "⚠ '{}' ({err}) — {}",
+                                pkg.name,
+                                tr("diferido al final", "deferred to end")
                             )));
                             deferred.push(pkg);
                         }
@@ -291,17 +316,15 @@ pub async fn execute_plan<F>(
             }
             Source::Flatpak => {
                 for pkg in phase.packages {
-                    emit(RunnerEvent::LogLine(format!(
-                        "\n→ Actualizando Flatpak: {}",
-                        pkg.name
-                    )));
-                    let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
+                    let target = pkg.install_target().to_string();
+                    emit(RunnerEvent::LogLine(format!("\n→ Flatpak: {target}")));
+                    let args = vec!["update".to_string(), "-y".to_string(), target.clone()];
                     match run_streaming("flatpak", &args, None, &emit).await {
                         Ok(()) => summary.succeeded.push(pkg),
                         Err(err) => {
                             emit(RunnerEvent::LogLine(format!(
-                                "⚠ Falló Flatpak '{}' ({err}). Marcado para reintentar al final.",
-                                pkg.name
+                                "⚠ Flatpak '{target}' ({err}) — {}",
+                                tr("diferido al final", "deferred to end")
                             )));
                             deferred.push(pkg);
                         }
@@ -316,17 +339,30 @@ pub async fn execute_plan<F>(
         emit(RunnerEvent::PhaseStarted {
             index: total_phases,
             total: total_phases,
-            title: format!("Reintentando paquetes diferidos ({})", deferred.len()),
+            title: format!(
+                "{} ({})",
+                tr(
+                    "Reintentando paquetes diferidos",
+                    "Retrying deferred packages"
+                ),
+                deferred.len()
+            ),
         });
         emit(RunnerEvent::LogLine(format!(
-            "\n=== Reintento final de {} paquete(s) diferido(s) ===",
+            "\n=== {} ({}) ===",
+            tr(
+                "Reintento final de diferidos",
+                "Final retry of deferred packages"
+            ),
             deferred.len()
         )));
 
         for pkg in deferred {
+            let target = pkg.install_target().to_string();
             emit(RunnerEvent::LogLine(format!(
-                "\n↻ Reintentando {} ({})...",
-                pkg.name, pkg.source
+                "\n↻ {} {target} ({})...",
+                tr("Reintentando", "Retrying"),
+                pkg.source
             )));
 
             let res = match pkg.source {
@@ -334,7 +370,7 @@ pub async fn execute_plan<F>(
                     let args = vec![
                         "-S".to_string(),
                         "pacman".to_string(),
-                        "-S".to_string(),
+                        "-Sy".to_string(),
                         "--needed".to_string(),
                         "--noconfirm".to_string(),
                         pkg.name.clone(),
@@ -354,7 +390,7 @@ pub async fn execute_plan<F>(
                     run_streaming(aur_helper, &args, None, &emit).await
                 }
                 Source::Flatpak => {
-                    let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
+                    let args = vec!["update".to_string(), "-y".to_string(), target.clone()];
                     run_streaming("flatpak", &args, None, &emit).await
                 }
             };
@@ -362,10 +398,7 @@ pub async fn execute_plan<F>(
             match res {
                 Ok(()) => summary.succeeded.push(pkg),
                 Err(reason) => {
-                    emit(RunnerEvent::LogLine(format!(
-                        "✖ Fallo definitivo en '{}': {reason}",
-                        pkg.name
-                    )));
+                    emit(RunnerEvent::LogLine(format!("✖ '{target}': {reason}")));
                     summary.failed.push(FailedPackage {
                         package: pkg,
                         reason,
@@ -376,9 +409,12 @@ pub async fn execute_plan<F>(
     }
 
     emit(RunnerEvent::LogLine(format!(
-        "\n=== Proceso finalizado: {} exitosos, {} fallidos ===",
+        "\n=== {}: {} {}, {} {} ===",
+        tr("Proceso finalizado", "Process finished"),
         summary.succeeded.len(),
-        summary.failed.len()
+        tr("exitosos", "succeeded"),
+        summary.failed.len(),
+        tr("fallidos", "failed")
     )));
     emit(RunnerEvent::Finished(summary));
 }
@@ -393,9 +429,11 @@ pub async fn retry_single_package<F>(
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
+    let target = pkg.install_target().to_string();
     emit(RunnerEvent::LogLine(format!(
-        "\n↻ Reintentando '{}' ({})...",
-        pkg.name, pkg.source
+        "\n↻ {} '{target}' ({})...",
+        tr("Reintentando", "Retrying"),
+        pkg.source
     )));
     match pkg.source {
         Source::Pacman => {
@@ -422,13 +460,13 @@ where
             run_streaming(aur_helper, &args, None, emit).await
         }
         Source::Flatpak => {
-            let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
+            let args = vec!["update".to_string(), "-y".to_string(), target];
             run_streaming("flatpak", &args, None, emit).await
         }
     }
 }
 
-/// Desinstala un paquete del sistema (pacman -Rns para Pacman/AUR o flatpak uninstall para Flatpak).
+/// Desinstala un paquete del sistema (`pacman -Rns` para Pacman/AUR o `flatpak uninstall` para Flatpak).
 pub async fn uninstall_package<F>(
     pkg: &PackageUpdate,
     sudo_password: Option<&str>,
@@ -437,9 +475,11 @@ pub async fn uninstall_package<F>(
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
+    let target = pkg.install_target().to_string();
     emit(RunnerEvent::LogLine(format!(
-        "\n🗑 Desinstalando '{}' ({})...",
-        pkg.name, pkg.source
+        "\n🗑 {} '{target}' ({})...",
+        tr("Desinstalando", "Uninstalling"),
+        pkg.source
     )));
     match pkg.source {
         Source::Pacman | Source::Aur => {
@@ -453,12 +493,14 @@ where
             run_streaming("sudo", &args, sudo_password, emit).await
         }
         Source::Flatpak => {
-            let args = vec!["uninstall".to_string(), "-y".to_string(), pkg.name.clone()];
+            let args = vec!["uninstall".to_string(), "-y".to_string(), target];
             run_streaming("flatpak", &args, None, emit).await
         }
     }
 }
 
+/// Ejecuta un proceso leyendo `stdout` y `stderr` de forma concurrente para evitar deadlocks
+/// por llenado de pipe y mostrar la salida en tiempo real.
 async fn run_streaming<F>(
     program: &str,
     args: &[String],
@@ -481,51 +523,56 @@ where
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("No se pudo lanzar '{program}': {e}"))?;
+        .map_err(|e| format!("Failed to spawn '{program}': {e}"))?;
 
-    if let Some(pwd) = stdin_password {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(format!("{pwd}\n").as_bytes()).await;
-            let _ = stdin.flush().await;
-        }
+    if let Some(pwd) = stdin_password
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(format!("{pwd}\n").as_bytes()).await;
+        let _ = stdin.flush().await;
     }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let mut last_error = String::new();
-
-    if let Some(out) = stdout {
-        let mut reader = BufReader::new(out).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            emit(RunnerEvent::LogLine(line));
-        }
-    }
-
-    if let Some(err) = stderr {
-        let mut reader = BufReader::new(err).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            // Filtrar el prompt de contraseña de sudo -S si aparece en stderr
-            if !line.trim().starts_with("[sudo]") {
-                last_error = line.clone();
+    let out_fut = async {
+        if let Some(out) = stdout {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
                 emit(RunnerEvent::LogLine(line));
             }
         }
-    }
+    };
+
+    let err_fut = async {
+        let mut last_error = String::new();
+        if let Some(err) = stderr {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !line.trim().starts_with("[sudo]") {
+                    last_error = line.clone();
+                    emit(RunnerEvent::LogLine(line));
+                }
+            }
+        }
+        last_error
+    };
+
+    let ((), last_error) = tokio::join!(out_fut, err_fut);
 
     let status = child
         .wait()
         .await
-        .map_err(|e| format!("Error esperando a '{program}': {e}"))?;
+        .map_err(|e| format!("Error waiting for '{program}': {e}"))?;
 
     if status.success() {
         Ok(())
     } else {
         let code = status.code().unwrap_or(-1);
         if last_error.is_empty() {
-            Err(format!("Código de salida {code}"))
+            Err(format!("{} {code}", tr("Código de salida", "Exit code")))
         } else {
-            Err(format!("Código {code}: {last_error}"))
+            Err(format!("{} {code}: {last_error}", tr("Código", "Code")))
         }
     }
 }
@@ -537,6 +584,7 @@ mod tests {
     fn dummy_pkg(name: &str, source: Source, depends: Vec<&str>) -> PackageUpdate {
         PackageUpdate {
             name: name.to_string(),
+            target_ref: None,
             current_version: "1.0".to_string(),
             new_version: "2.0".to_string(),
             source,

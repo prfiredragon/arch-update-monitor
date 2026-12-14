@@ -149,9 +149,11 @@ impl App {
         });
     }
 
-    fn remove_failed_by_name(&mut self, name: &str) {
+    fn remove_failed_by_target(&mut self, target: &str) {
         let mut guard = self.failed_packages.guard();
-        let pos = guard.iter().position(|r| r.failed.package.name == name);
+        let pos = guard
+            .iter()
+            .position(|r| r.failed.package.install_target() == target);
         if let Some(pos) = pos {
             guard.remove(pos);
         }
@@ -185,7 +187,7 @@ impl App {
             let names = p
                 .packages
                 .iter()
-                .map(|pkg| pkg.name.as_str())
+                .map(|pkg| pkg.install_target())
                 .collect::<Vec<_>>()
                 .join(", ");
             self.append_log(&format!("  {}. {} -> [{}]", i + 1, p.title, names));
@@ -803,8 +805,9 @@ impl Component for App {
                 else {
                     return;
                 };
+                let target = pkg.install_target().to_string();
                 self.mode = ViewMode::Updating;
-                self.phase_title = format!("{} {}...", tr("Reintentando", "Retrying"), pkg.name);
+                self.phase_title = format!("{} {target}...", tr("Reintentando", "Retrying"));
                 let sudo_password = self.sudo_password.clone();
                 let aur_helper = self.aur_helper_bin();
                 sender.command(move |out, _shutdown| async move {
@@ -819,24 +822,27 @@ impl Component for App {
                     )
                     .await;
                     let _ = out.send(AppCmd::SingleActionDone {
-                        pkg_name: pkg.name,
+                        pkg_name: target,
                         action: tr("Reintento", "Retry").to_string(),
                         result: res,
                     });
                 });
             }
             AppMsg::BlockFailed(idx) => {
-                let Some(name) = self
+                let Some(target) = self
                     .failed_packages
                     .get(idx.current_index())
-                    .map(|r| r.failed.package.name.clone())
+                    .map(|r| r.failed.package.install_target().to_string())
                 else {
                     return;
                 };
-                match self.config.block(&name) {
+                match self.config.block(&target) {
                     Ok(()) => {
-                        self.append_log(&format!("🚫 '{name}' bloqueado en configuración."));
-                        self.remove_failed_by_name(&name);
+                        self.append_log(&format!(
+                            "🚫 '{target}' {}.",
+                            tr("bloqueado en configuración", "blocked in config")
+                        ));
+                        self.remove_failed_by_target(&target);
                     }
                     Err(e) => {
                         self.append_log(&format!("⚠ Error: {e}"));
@@ -851,8 +857,9 @@ impl Component for App {
                 else {
                     return;
                 };
+                let target = pkg.install_target().to_string();
                 self.mode = ViewMode::Updating;
-                self.phase_title = format!("{} {}...", tr("Desinstalando", "Uninstalling"), pkg.name);
+                self.phase_title = format!("{} {target}...", tr("Desinstalando", "Uninstalling"));
                 let sudo_password = self.sudo_password.clone();
                 sender.command(move |out, _shutdown| async move {
                     let out_clone = out.clone();
@@ -862,18 +869,14 @@ impl Component for App {
                         })
                         .await;
                     let _ = out.send(AppCmd::SingleActionDone {
-                        pkg_name: pkg.name,
+                        pkg_name: target,
                         action: tr("Desinstalación", "Uninstall").to_string(),
                         result: res,
                     });
                 });
             }
             AppMsg::SelfUpdateBinary => {
-                let Some(url) = self
-                    .new_release
-                    .as_ref()
-                    .and_then(|r| r.binary_url.clone())
-                else {
+                let Some(url) = self.new_release.as_ref().and_then(|r| r.binary_url.clone()) else {
                     return;
                 };
                 self.mode = ViewMode::Updating;
@@ -941,7 +944,9 @@ impl Component for App {
                 let mut guard = self.packages.guard();
                 guard.clear();
                 for mut update in result.updates {
-                    if self.config.is_blocked(&update.name) {
+                    if self.config.is_blocked(update.install_target())
+                        || self.config.is_blocked(&update.name)
+                    {
                         update.selected = false;
                         update.warnings.push(WarningKind::Notice(
                             tr("Bloqueado por el usuario", "Blocked by user").to_string(),
@@ -1000,11 +1005,15 @@ impl Component for App {
                         tr("fallidos", "failed"),
                     );
                     let _ = self.history.record(
-                        summary.succeeded.iter().map(|p| p.name.clone()).collect(),
+                        summary
+                            .succeeded
+                            .iter()
+                            .map(|p| p.install_target().to_string())
+                            .collect(),
                         summary
                             .failed
                             .iter()
-                            .map(|f| f.package.name.clone())
+                            .map(|f| f.package.install_target().to_string())
                             .collect(),
                     );
                     {
@@ -1028,7 +1037,7 @@ impl Component for App {
                 match result {
                     Ok(()) => {
                         self.append_log(&format!("✔ {action} ({pkg_name}) OK."));
-                        self.remove_failed_by_name(&pkg_name);
+                        self.remove_failed_by_target(&pkg_name);
                         self.phase_title = format!("{action}: {pkg_name}");
                     }
                     Err(err) => {

@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
+use relm4::gtk::glib;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,7 +23,7 @@ pub struct UpdateHistory {
 impl UpdateHistory {
     pub fn history_path() -> Result<PathBuf> {
         let dirs = ProjectDirs::from("dev", "prfiredragon", "arch-update-monitor")
-            .context("No se pudo resolver el directorio XDG")?;
+            .context("Failed to resolve XDG data directory")?;
         Ok(dirs.data_local_dir().join("history.json"))
     }
 
@@ -63,7 +64,6 @@ impl UpdateHistory {
                 failed,
             },
         );
-        // Mantener un máximo razonable de 100 entradas
         self.entries.truncate(100);
         self.save()
     }
@@ -84,10 +84,16 @@ impl UpdateHistory {
 
         let mut out = String::new();
         for (i, entry) in self.entries.iter().enumerate() {
+            let formatted_date = glib::DateTime::from_unix_local(entry.timestamp as i64)
+                .ok()
+                .and_then(|dt| dt.format("%Y-%m-%d %H:%M:%S").ok())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("epoch {}", entry.timestamp));
+
             out.push_str(&format!(
-                "#{}  (epoch {})\n",
+                "#{} — {}\n",
                 self.entries.len() - i,
-                entry.timestamp
+                formatted_date
             ));
             if !entry.succeeded.is_empty() {
                 out.push_str(&format!(

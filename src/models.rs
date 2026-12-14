@@ -1,5 +1,7 @@
 use std::fmt;
 
+use crate::i18n::tr;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
     Pacman,
@@ -11,7 +13,7 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Pacman => write!(f, "Pacman"),
-            Source::Aur => write!(f, "AUR (yay)"),
+            Source::Aur => write!(f, "AUR"),
             Source::Flatpak => write!(f, "Flatpak"),
         }
     }
@@ -32,13 +34,11 @@ pub enum WarningKind {
 impl WarningKind {
     pub fn label(&self) -> String {
         match self {
-            WarningKind::OutOfDate => "Obsoleto en AUR".to_string(),
-            WarningKind::Orphaned => "Huérfano en AUR".to_string(),
-            WarningKind::SecurityAdvisory {
-                id,
-                severity,
-                kind,
-            } => format!("Seguridad [{severity}] {id}: {kind}"),
+            WarningKind::OutOfDate => tr("Obsoleto en AUR", "Out-of-date in AUR").to_string(),
+            WarningKind::Orphaned => tr("Huérfano en AUR", "Orphaned in AUR").to_string(),
+            WarningKind::SecurityAdvisory { id, severity, kind } => {
+                format!("{} [{severity}] {id}: {kind}", tr("Seguridad", "Security"))
+            }
             WarningKind::Notice(msg) => msg.clone(),
         }
     }
@@ -51,6 +51,8 @@ impl WarningKind {
 #[derive(Debug, Clone)]
 pub struct PackageUpdate {
     pub name: String,
+    /// Identificador exacto para comandos (ej. `app.id//branch` en Flatpak cuando hay varias ramas).
+    pub target_ref: Option<String>,
     pub current_version: String,
     pub new_version: String,
     pub source: Source,
@@ -58,6 +60,13 @@ pub struct PackageUpdate {
     pub warnings: Vec<WarningKind>,
     pub depends: Vec<String>,
     pub make_depends: Vec<String>,
+}
+
+impl PackageUpdate {
+    /// Identificador único para instalación/desinstalación y bloqueo.
+    pub fn install_target(&self) -> &str {
+        self.target_ref.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

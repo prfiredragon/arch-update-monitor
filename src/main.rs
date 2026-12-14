@@ -15,13 +15,20 @@ fn main() {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Update Monitor v{}\n\
-             Uso:\n\
-               update_monitor                  Abre la interfaz gráfica\n\
-               update_monitor --check          Revisa actualizaciones y muestra notificación Wayland\n\
-               update_monitor --daemon         Ejecuta en segundo plano (para systemd --user)\n\
-               update_monitor --interval MIN   Intervalo en minutos para --daemon (por defecto: 60)",
-            env!("CARGO_PKG_VERSION")
+            "Arch Update Monitor v{}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            i18n::tr(
+                "Uso:\n\
+                 \x20 arch-update-monitor                  Abre la interfaz gráfica\n\
+                 \x20 arch-update-monitor --check          Revisa actualizaciones y muestra notificación Wayland\n\
+                 \x20 arch-update-monitor --daemon         Ejecuta en segundo plano (para systemd --user)\n\
+                 \x20 arch-update-monitor --interval MIN   Intervalo en minutos para --daemon (por defecto: 60)",
+                "Usage:\n\
+                 \x20 arch-update-monitor                  Open the graphical interface\n\
+                 \x20 arch-update-monitor --check          Check for updates and show Wayland notification\n\
+                 \x20 arch-update-monitor --daemon         Run in background (for systemd --user)\n\
+                 \x20 arch-update-monitor --interval MIN   Interval in minutes for --daemon (default: 60)",
+            )
         );
         return;
     }

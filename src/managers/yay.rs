@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use tokio::process::Command;
 
+use crate::i18n::tr;
 use crate::models::{PackageUpdate, Source, WarningKind};
 
 #[derive(Debug, Deserialize)]
@@ -31,7 +32,7 @@ pub async fn check_updates(helper_bin: &str) -> Result<Vec<PackageUpdate>> {
         .args(["-Qua"])
         .output()
         .await
-        .with_context(|| format!("No se pudo ejecutar {helper_bin} -Qua"))?;
+        .with_context(|| format!("Failed to execute {helper_bin} -Qua"))?;
 
     let code = output.status.code().unwrap_or(-1);
     if !output.status.success() {
@@ -39,25 +40,28 @@ pub async fn check_updates(helper_bin: &str) -> Result<Vec<PackageUpdate>> {
         if code == 1 && stderr.is_empty() {
             return Ok(Vec::new());
         }
-        anyhow::bail!("Error consultando {helper_bin} (código {code}): {stderr}");
+        anyhow::bail!(
+            "{} {helper_bin} ({code}): {stderr}",
+            tr("Error consultando", "Error querying")
+        );
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut updates = parse_yay_output(&stdout);
+    let mut updates = parse_aur_output(&stdout);
 
-    if !updates.is_empty() {
-        if let Ok(info_map) = fetch_aur_metadata(&updates).await {
-            for pkg in &mut updates {
-                if let Some(info) = info_map.get(&pkg.name) {
-                    if info.out_of_date.is_some() {
-                        pkg.warnings.push(WarningKind::OutOfDate);
-                    }
-                    if info.maintainer.is_none() {
-                        pkg.warnings.push(WarningKind::Orphaned);
-                    }
-                    pkg.depends = info.depends.clone();
-                    pkg.make_depends = info.make_depends.clone();
+    if !updates.is_empty()
+        && let Ok(info_map) = fetch_aur_metadata(&updates).await
+    {
+        for pkg in &mut updates {
+            if let Some(info) = info_map.get(&pkg.name) {
+                if info.out_of_date.is_some() {
+                    pkg.warnings.push(WarningKind::OutOfDate);
                 }
+                if info.maintainer.is_none() {
+                    pkg.warnings.push(WarningKind::Orphaned);
+                }
+                pkg.depends = info.depends.clone();
+                pkg.make_depends = info.make_depends.clone();
             }
         }
     }
@@ -65,15 +69,15 @@ pub async fn check_updates(helper_bin: &str) -> Result<Vec<PackageUpdate>> {
     Ok(updates)
 }
 
-fn parse_yay_output(stdout: &str) -> Vec<PackageUpdate> {
+fn parse_aur_output(stdout: &str) -> Vec<PackageUpdate> {
     stdout
         .lines()
         .filter_map(|line| {
-            // Formato: "paquete-aur 1.0-1 -> 1.1-1"
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 4 && parts[2] == "->" {
                 Some(PackageUpdate {
                     name: parts[0].to_string(),
+                    target_ref: None,
                     current_version: parts[1].to_string(),
                     new_version: parts[3].to_string(),
                     source: Source::Aur,

@@ -4,6 +4,7 @@ use std::time::Duration;
 use notify_rust::{Hint, Notification, Timeout};
 
 use crate::config::AppConfig;
+use crate::i18n::tr;
 use crate::managers;
 use crate::models::Source;
 
@@ -16,7 +17,7 @@ pub async fn run_check_once() {
     let actionable: Vec<_> = result
         .updates
         .into_iter()
-        .filter(|u| !config.is_blocked(&u.name))
+        .filter(|u| !config.is_blocked(u.install_target()) && !config.is_blocked(&u.name))
         .collect();
 
     if actionable.is_empty() {
@@ -35,10 +36,7 @@ pub async fn run_check_once() {
         .iter()
         .filter(|u| u.source == Source::Flatpak)
         .count();
-    let warnings_count = actionable
-        .iter()
-        .filter(|u| !u.warnings.is_empty())
-        .count();
+    let warnings_count = actionable.iter().filter(|u| !u.warnings.is_empty()).count();
 
     let mut parts = Vec::new();
     if pacman_count > 0 {
@@ -53,14 +51,25 @@ pub async fn run_check_once() {
 
     let mut body = parts.join(" • ");
     if warnings_count > 0 {
-        body.push_str(&format!("\n⚠ {warnings_count} paquete(s) con advertencias"));
+        body.push_str(&format!(
+            "\n⚠ {warnings_count} {}",
+            tr("paquete(s) con advertencias", "package(s) with warnings")
+        ));
     }
-    body.push_str("\nHaz clic para abrir Update Monitor.");
+    body.push_str(&format!(
+        "\n{}",
+        tr(
+            "Haz clic para abrir Arch Update Monitor.",
+            "Click to open Arch Update Monitor."
+        )
+    ));
 
-    let summary = format!("Actualizaciones disponibles ({})", actionable.len());
+    let summary = format!(
+        "{} ({})",
+        tr("Actualizaciones disponibles", "Updates available"),
+        actionable.len()
+    );
 
-    // notify-rust bloquea esperando el clic en la notificación, así que lo ejecutamos
-    // en un hilo bloqueante de tokio para no congelar el runtime.
     let _ = tokio::task::spawn_blocking(move || {
         let Ok(handle) = Notification::new()
             .appname("Arch Update Monitor")
@@ -68,8 +77,11 @@ pub async fn run_check_once() {
             .body(&body)
             .icon("system-software-update")
             .hint(Hint::DesktopEntry("arch-update-monitor".to_string()))
-            .action("default", "Abrir Update Monitor")
-            .action("open", "Abrir")
+            .action(
+                "default",
+                tr("Abrir Arch Update Monitor", "Open Arch Update Monitor"),
+            )
+            .action("open", tr("Abrir", "Open"))
             .timeout(Timeout::Never)
             .show()
         else {
@@ -77,10 +89,10 @@ pub async fn run_check_once() {
         };
 
         handle.wait_for_action(|action| {
-            if action == "default" || action == "open" {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = Command::new(exe).spawn();
-                }
+            if (action == "default" || action == "open")
+                && let Ok(exe) = std::env::current_exe()
+            {
+                let _ = Command::new(exe).spawn();
             }
         });
     })
