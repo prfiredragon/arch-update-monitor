@@ -32,7 +32,15 @@ sudo pacman -S gtk4 libadwaita pacman-contrib
 
 ## Instalación
 
-El script `install.sh` compila en modo release, instala el binario en `~/.local/share/arch-update-monitor`, crea el lanzador `.desktop` y activa el servicio `systemd --user`:
+### Instalación rápida con `curl`
+
+Instala automáticamente en `~/.local/share/arch-update-monitor`, crea el lanzador `.desktop` y activa el servicio `systemd --user`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/prfiredragon/arch-update-monitor/main/install.sh | bash
+```
+
+### Instalación manual desde el repositorio
 
 ```bash
 git clone git@github.com:prfiredragon/arch-update-monitor.git

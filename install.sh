@@ -2,17 +2,35 @@
 set -euo pipefail
 
 APP_NAME="arch-update-monitor"
+REPO_URL="https://github.com/prfiredragon/arch-update-monitor.git"
 INSTALL_DIR="${HOME}/.local/share/${APP_NAME}"
 BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 DESKTOP_DIR="${HOME}/.local/share/applications"
 
+TMP_DIR=""
+cleanup() {
+    if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+        rm -rf "${TMP_DIR}"
+    fi
+}
+trap cleanup EXIT
+
+if [[ -f "Cargo.toml" && -d "src" ]]; then
+    SRC_DIR="$(pwd)"
+else
+    echo "==> Clonando ${REPO_URL}..."
+    TMP_DIR="$(mktemp -d)"
+    git clone --depth 1 "${REPO_URL}" "${TMP_DIR}"
+    SRC_DIR="${TMP_DIR}"
+fi
+
 echo "==> Compilando ${APP_NAME} en modo release..."
-cargo build --release
+(cd "${SRC_DIR}" && cargo build --release)
 
 echo "==> Instalando binario en ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}" "${BIN_DIR}" "${SYSTEMD_DIR}" "${DESKTOP_DIR}"
-install -m 755 "target/release/update_monitor" "${INSTALL_DIR}/${APP_NAME}"
+install -m 755 "${SRC_DIR}/target/release/update_monitor" "${INSTALL_DIR}/${APP_NAME}"
 ln -sf "${INSTALL_DIR}/${APP_NAME}" "${BIN_DIR}/${APP_NAME}"
 
 echo "==> Creando lanzador de escritorio (${DESKTOP_DIR}/${APP_NAME}.desktop)..."
