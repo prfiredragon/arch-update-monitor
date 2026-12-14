@@ -60,11 +60,26 @@ pub struct PackageUpdate {
     pub make_depends: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AurHelper {
+    Yay,
+    Paru,
+}
+
+impl AurHelper {
+    pub fn bin(&self) -> &'static str {
+        match self {
+            AurHelper::Yay => "yay",
+            AurHelper::Paru => "paru",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ManagerStatus {
     pub pacman: bool,
     pub checkupdates: bool,
-    pub yay: bool,
+    pub aur_helper: Option<AurHelper>,
     pub flatpak: bool,
 }
 

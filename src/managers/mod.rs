@@ -3,14 +3,22 @@ pub mod pacman;
 pub mod security;
 pub mod yay;
 
-use crate::models::{ManagerStatus, ScanResult};
+use crate::models::{AurHelper, ManagerStatus, ScanResult};
 
 /// Detecta qué gestores de paquetes están instalados en el sistema.
 pub fn detect_managers() -> ManagerStatus {
+    let aur_helper = if which::which("yay").is_ok() {
+        Some(AurHelper::Yay)
+    } else if which::which("paru").is_ok() {
+        Some(AurHelper::Paru)
+    } else {
+        None
+    };
+
     ManagerStatus {
         pacman: which::which("pacman").is_ok(),
         checkupdates: which::which("checkupdates").is_ok(),
-        yay: which::which("yay").is_ok(),
+        aur_helper,
         flatpak: which::which("flatpak").is_ok(),
     }
 }
@@ -32,9 +40,9 @@ pub async fn scan_all() -> ScanResult {
         }
     };
 
-    let yay_fut = async {
-        if status.yay {
-            Some(yay::check_updates().await)
+    let aur_fut = async {
+        if let Some(helper) = status.aur_helper {
+            Some((helper, yay::check_updates(helper.bin()).await))
         } else {
             None
         }
@@ -48,7 +56,7 @@ pub async fn scan_all() -> ScanResult {
         }
     };
 
-    let (pacman_res, yay_res, flatpak_res) = tokio::join!(pacman_fut, yay_fut, flatpak_fut);
+    let (pacman_res, aur_res, flatpak_res) = tokio::join!(pacman_fut, aur_fut, flatpak_fut);
 
     if let Some(res) = pacman_res {
         match res {
@@ -57,10 +65,10 @@ pub async fn scan_all() -> ScanResult {
         }
     }
 
-    if let Some(res) = yay_res {
+    if let Some((helper, res)) = aur_res {
         match res {
             Ok(list) => result.updates.extend(list),
-            Err(e) => result.errors.push(format!("AUR (yay): {e}")),
+            Err(e) => result.errors.push(format!("AUR ({}): {e}", helper.bin())),
         }
     }
 

@@ -15,15 +15,24 @@ const INSTALL_SCRIPT_URL: &str =
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub version: String,
+    pub binary_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
 }
 
 /// Consulta el último release en GitHub y devuelve `Some(ReleaseInfo)` si existe
-/// una versión distinta/superior a la actual (`CARGO_PKG_VERSION`).
+/// una versión superior a la actual (`CARGO_PKG_VERSION`).
 pub async fn check_latest_release() -> Option<ReleaseInfo> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
@@ -41,7 +50,16 @@ pub async fn check_latest_release() -> Option<ReleaseInfo> {
     let current = env!("CARGO_PKG_VERSION");
 
     if is_newer(&latest, current) {
-        Some(ReleaseInfo { version: latest })
+        let binary_url = release
+            .assets
+            .into_iter()
+            .find(|a| a.name.ends_with(".tar.gz"))
+            .map(|a| a.browser_download_url);
+
+        Some(ReleaseInfo {
+            version: latest,
+            binary_url,
+        })
     } else {
         None
     }
@@ -56,18 +74,57 @@ fn is_newer(latest: &str, current: &str) -> bool {
     parse(latest) > parse(current)
 }
 
-/// Descarga y ejecuta `install.sh` desde GitHub para compilar e instalar la última versión.
-pub async fn run_self_update<F>(emit: &F) -> Result<(), String>
+/// Descarga e instala el binario precompilado (`.tar.gz`) desde GitHub Releases.
+pub async fn run_binary_update<F>(binary_url: &str, emit: &F) -> Result<(), String>
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
     emit(RunnerEvent::LogLine(format!(
-        "=== Actualizando Arch Update Monitor desde {INSTALL_SCRIPT_URL} ==="
+        "=== Actualizando desde binario precompilado: {binary_url} ==="
     )));
 
-    let cmd = format!("(curl -fsSL {INSTALL_SCRIPT_URL} | bash) 2>&1");
+    let script = format!(
+        r#"set -euo pipefail
+INSTALL_DIR="${{HOME}}/.local/share/arch-update-monitor"
+BIN_DIR="${{HOME}}/.local/bin"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${{TMP_DIR}}"' EXIT
+echo "==> Descargando binario..."
+curl -fsSL "{binary_url}" -o "${{TMP_DIR}}/release.tar.gz"
+echo "==> Extrayendo..."
+tar -xzf "${{TMP_DIR}}/release.tar.gz" -C "${{TMP_DIR}}"
+mkdir -p "${{INSTALL_DIR}}" "${{BIN_DIR}}"
+install -m 755 "${{TMP_DIR}}/arch-update-monitor" "${{INSTALL_DIR}}/arch-update-monitor"
+ln -sf "${{INSTALL_DIR}}/arch-update-monitor" "${{BIN_DIR}}/arch-update-monitor"
+echo "==> Reiniciando servicio systemd --user..."
+systemctl --user restart arch-update-monitor.service 2>/dev/null || true
+echo "✔ Binario actualizado correctamente."
+"#
+    );
+
+    run_bash_streaming(&script, emit).await
+}
+
+/// Descarga y ejecuta `install.sh` desde GitHub para compilar e instalar desde código fuente.
+pub async fn run_source_update<F>(emit: &F) -> Result<(), String>
+where
+    F: Fn(RunnerEvent) + Send + Sync,
+{
+    emit(RunnerEvent::LogLine(format!(
+        "=== Compilando y actualizando desde código ({INSTALL_SCRIPT_URL}) ==="
+    )));
+
+    let script = format!("(curl -fsSL {INSTALL_SCRIPT_URL} | bash) 2>&1");
+    run_bash_streaming(&script, emit).await
+}
+
+async fn run_bash_streaming<F>(script: &str, emit: &F) -> Result<(), String>
+where
+    F: Fn(RunnerEvent) + Send + Sync,
+{
+    let wrapped = format!("({script}) 2>&1");
     let mut child = Command::new("bash")
-        .args(["-c", &cmd])
+        .args(["-c", &wrapped])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

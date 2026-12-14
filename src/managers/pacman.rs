@@ -5,26 +5,33 @@ use crate::models::{PackageUpdate, Source};
 
 /// Consulta actualizaciones pendientes de pacman.
 /// Prefiere `checkupdates` (seguro, sin root y sin romper la DB local).
-/// Si no está instalado, usa `pacman -Qu` como fallback.
+/// Si `checkupdates` falla (ej. "Cannot fetch updates" por lock/mirror/red temporal),
+/// hace fallback automático a `pacman -Qu` para no bloquear al usuario.
 pub async fn check_updates(has_checkupdates: bool) -> Result<Vec<PackageUpdate>> {
-    let output = if has_checkupdates {
-        Command::new("checkupdates")
-            .output()
-            .await
-            .context("No se pudo ejecutar checkupdates")?
-    } else {
-        Command::new("pacman")
-            .args(["-Qu"])
-            .output()
-            .await
-            .context("No se pudo ejecutar pacman -Qu")?
-    };
+    if has_checkupdates {
+        if let Ok(output) = Command::new("checkupdates").output().await {
+            let code = output.status.code().unwrap_or(-1);
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return Ok(parse_pacman_output(&stdout));
+            }
+            if code == 2 {
+                return Ok(Vec::new());
+            }
+            // Si checkupdates falló (ej. código 1: "Cannot fetch updates"), hacemos fallback a pacman -Qu
+        }
+    }
 
-    // checkupdates retorna 2 cuando no hay actualizaciones; pacman -Qu retorna 1.
+    let output = Command::new("pacman")
+        .args(["-Qu"])
+        .output()
+        .await
+        .context("No se pudo ejecutar pacman -Qu")?;
+
     let code = output.status.code().unwrap_or(-1);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if (has_checkupdates && code == 2) || (!has_checkupdates && code == 1 && stderr.is_empty()) {
+        if code == 1 && stderr.is_empty() {
             return Ok(Vec::new());
         }
         anyhow::bail!("Error consultando pacman (código {code}): {stderr}");
@@ -38,7 +45,6 @@ pub fn parse_pacman_output(stdout: &str) -> Vec<PackageUpdate> {
     stdout
         .lines()
         .filter_map(|line| {
-            // Formato típico: "linux 6.12.1-1 -> 6.12.2-1"
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 4 && parts[2] == "->" {
                 Some(PackageUpdate {

@@ -7,6 +7,8 @@ use relm4::factory::FactoryVecDeque;
 use relm4::prelude::*;
 
 use crate::config::AppConfig;
+use crate::history::UpdateHistory;
+use crate::i18n::tr;
 use crate::managers;
 use crate::models::{ManagerStatus, PackageUpdate, ScanResult, Source, WarningKind};
 use crate::planner::{self, ExecutionSummary, RunnerEvent};
@@ -20,12 +22,15 @@ enum ViewMode {
     Auth,
     Updating,
     Finished,
+    History,
+    Pkgbuild,
 }
 
 pub struct App {
     mode: ViewMode,
     scanning: bool,
     config: AppConfig,
+    history: UpdateHistory,
     status: ManagerStatus,
     errors: Vec<String>,
     packages: FactoryVecDeque<PackageRow>,
@@ -35,6 +40,9 @@ pub struct App {
     log_buffer: gtk::TextBuffer,
     log_view: gtk::TextView,
     log_scrolled: gtk::ScrolledWindow,
+    history_buffer: gtk::TextBuffer,
+    pkgbuild_title: String,
+    pkgbuild_buffer: gtk::TextBuffer,
     summary: ExecutionSummary,
     new_release: Option<ReleaseInfo>,
     password_entry: gtk::PasswordEntry,
@@ -47,23 +55,31 @@ pub struct App {
 pub enum AppMsg {
     Refresh,
     TogglePackage(DynamicIndex, bool),
+    ViewPkgbuild(String),
     SelectAll,
     DeselectAll,
     UpdateSelected,
     SubmitPassword,
     CancelAuth,
     BackToList,
+    OpenHistory,
+    ClearHistory,
     CloseApp,
     RetryFailed(DynamicIndex),
     BlockFailed(DynamicIndex),
     UninstallFailed(DynamicIndex),
-    SelfUpdate,
+    SelfUpdateBinary,
+    SelfUpdateSource,
 }
 
 #[derive(Debug)]
 pub enum AppCmd {
     ScanCompleted(ScanResult),
     ReleaseChecked(Option<ReleaseInfo>),
+    PkgbuildLoaded {
+        pkg_name: String,
+        content: Result<String, String>,
+    },
     AuthChecked {
         password: String,
         result: Result<(), String>,
@@ -71,12 +87,19 @@ pub enum AppCmd {
     Runner(RunnerEvent),
     SingleActionDone {
         pkg_name: String,
-        action: &'static str,
+        action: String,
         result: Result<(), String>,
     },
 }
 
 impl App {
+    fn aur_helper_bin(&self) -> String {
+        self.status
+            .aur_helper
+            .map(|h| h.bin().to_string())
+            .unwrap_or_else(|| "yay".to_string())
+    }
+
     fn selected_packages(&self) -> Vec<PackageUpdate> {
         self.packages
             .iter()
@@ -96,21 +119,21 @@ impl App {
         let mut items = Vec::new();
         if self.status.pacman {
             items.push(if self.status.checkupdates {
-                "Pacman (checkupdates)"
+                "Pacman (checkupdates)".to_string()
             } else {
-                "Pacman (-Qu)"
+                "Pacman (-Qu)".to_string()
             });
         }
-        if self.status.yay {
-            items.push("AUR (yay)");
+        if let Some(helper) = self.status.aur_helper {
+            items.push(format!("AUR ({})", helper.bin()));
         }
         if self.status.flatpak {
-            items.push("Flatpak");
+            items.push("Flatpak".to_string());
         }
         if items.is_empty() {
-            "Ningún gestor detectado".to_string()
+            tr("Ningún gestor detectado", "No package manager detected").to_string()
         } else {
-            format!("Detectados: {}", items.join(" • "))
+            format!("{}: {}", tr("Detectados", "Detected"), items.join(" • "))
         }
     }
 
@@ -147,9 +170,17 @@ impl App {
         self.summary = ExecutionSummary::default();
         self.failed_packages.guard().clear();
         self.log_buffer.set_text("");
-        self.phase_title = format!("Preparando {} fase(s)...", phases.len());
+        self.phase_title = format!(
+            "{} {}...",
+            tr("Preparando fases:", "Preparing phases:"),
+            phases.len()
+        );
 
-        self.append_log(&format!("Plan generado con {} fase(s):", phases.len()));
+        self.append_log(&format!(
+            "{} ({}):",
+            tr("Plan generado", "Generated plan"),
+            phases.len()
+        ));
         for (i, p) in phases.iter().enumerate() {
             let names = p
                 .packages
@@ -161,8 +192,9 @@ impl App {
         }
 
         let sudo_password = self.sudo_password.clone();
+        let aur_helper = self.aur_helper_bin();
         sender.command(move |out, _shutdown| async move {
-            planner::execute_plan(phases, sudo_password, move |event| {
+            planner::execute_plan(phases, &aur_helper, sudo_password, move |event| {
                 let _ = out.send(AppCmd::Runner(event));
             })
             .await;
@@ -179,9 +211,9 @@ impl Component for App {
 
     view! {
         adw::ApplicationWindow {
-            set_title: Some("Update Monitor"),
-            set_default_width: 820,
-            set_default_height: 640,
+            set_title: Some("Arch Update Monitor"),
+            set_default_width: 840,
+            set_default_height: 650,
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
@@ -190,7 +222,7 @@ impl Component for App {
                 adw::HeaderBar {
                     pack_start = &gtk::Button {
                         set_icon_name: "view-refresh-symbolic",
-                        set_tooltip_text: Some("Buscar actualizaciones"),
+                        set_tooltip_text: Some(tr("Buscar actualizaciones", "Check for updates")),
                         #[watch]
                         set_visible: model.mode == ViewMode::List,
                         #[watch]
@@ -199,14 +231,29 @@ impl Component for App {
                     },
 
                     pack_start = &gtk::Button {
-                        set_label: "Volver y refrescar",
+                        set_label: tr("Historial", "History"),
                         #[watch]
-                        set_visible: model.mode == ViewMode::Finished,
+                        set_visible: model.mode == ViewMode::List,
+                        connect_clicked => AppMsg::OpenHistory,
+                    },
+
+                    pack_start = &gtk::Button {
+                        set_label: tr("Volver", "Back"),
+                        #[watch]
+                        set_visible: matches!(model.mode, ViewMode::Finished | ViewMode::History | ViewMode::Pkgbuild),
                         connect_clicked => AppMsg::BackToList,
                     },
 
                     pack_end = &gtk::Button {
-                        set_label: "Cerrar",
+                        set_label: tr("Borrar historial", "Clear history"),
+                        add_css_class: "destructive-action",
+                        #[watch]
+                        set_visible: model.mode == ViewMode::History && !model.history.entries.is_empty(),
+                        connect_clicked => AppMsg::ClearHistory,
+                    },
+
+                    pack_end = &gtk::Button {
+                        set_label: tr("Cerrar", "Close"),
                         add_css_class: "suggested-action",
                         #[watch]
                         set_visible: model.mode == ViewMode::Finished,
@@ -217,7 +264,7 @@ impl Component for App {
                         #[watch]
                         set_visible: model.mode == ViewMode::List,
                         #[watch]
-                        set_label: &format!("Actualizar ({})", model.selected_count()),
+                        set_label: &format!("{} ({})", tr("Actualizar", "Update"), model.selected_count()),
                         add_css_class: "suggested-action",
                         #[watch]
                         set_sensitive: !model.scanning && model.selected_count() > 0,
@@ -232,11 +279,12 @@ impl Component for App {
                     set_orientation: gtk::Orientation::Vertical,
                     set_vexpand: true,
 
+                    // Banner de nueva versión en GitHub con 2 botones (Binario / Código)
                     gtk::Box {
                         #[watch]
                         set_visible: model.new_release.is_some(),
                         set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 12,
+                        set_spacing: 8,
                         set_margin_start: 16,
                         set_margin_end: 16,
                         set_margin_top: 8,
@@ -246,7 +294,11 @@ impl Component for App {
                             set_label: &model
                                 .new_release
                                 .as_ref()
-                                .map(|r| format!("⬆ Nueva versión de Update Monitor disponible: v{}", r.version))
+                                .map(|r| format!(
+                                    "⬆ {}: v{}",
+                                    tr("Nueva versión disponible", "New version available"),
+                                    r.version
+                                ))
                                 .unwrap_or_default(),
                             set_wrap: true,
                             set_hexpand: true,
@@ -256,9 +308,20 @@ impl Component for App {
                         },
 
                         gtk::Button {
-                            set_label: "Actualizar app",
+                            set_label: tr("Actualizar de binario", "Update from binary"),
                             add_css_class: "suggested-action",
-                            connect_clicked => AppMsg::SelfUpdate,
+                            #[watch]
+                            set_visible: model
+                                .new_release
+                                .as_ref()
+                                .and_then(|r| r.binary_url.as_ref())
+                                .is_some(),
+                            connect_clicked => AppMsg::SelfUpdateBinary,
+                        },
+
+                        gtk::Button {
+                            set_label: tr("Actualizar de código", "Update from source"),
+                            connect_clicked => AppMsg::SelfUpdateSource,
                         },
                     },
 
@@ -296,7 +359,7 @@ impl Component for App {
                         },
 
                         gtk::Button {
-                            set_label: "Todos",
+                            set_label: tr("Todos", "All"),
                             add_css_class: "flat",
                             #[watch]
                             set_sensitive: !model.scanning && !model.packages.is_empty(),
@@ -304,7 +367,7 @@ impl Component for App {
                         },
 
                         gtk::Button {
-                            set_label: "Ninguno",
+                            set_label: tr("Ninguno", "None"),
                             add_css_class: "flat",
                             #[watch]
                             set_sensitive: !model.scanning && !model.packages.is_empty(),
@@ -331,7 +394,10 @@ impl Component for App {
                         },
 
                         gtk::Label {
-                            set_label: "Buscando actualizaciones en Pacman, AUR y Flatpak...",
+                            set_label: tr(
+                                "Buscando actualizaciones en Pacman, AUR y Flatpak...",
+                                "Checking for updates in Pacman, AUR and Flatpak...",
+                            ),
                             add_css_class: "dim-label",
                         },
                     },
@@ -341,8 +407,11 @@ impl Component for App {
                         set_visible: !model.scanning && model.packages.is_empty(),
                         set_vexpand: true,
                         set_icon_name: Some("emblem-ok-symbolic"),
-                        set_title: "Tu sistema está al día",
-                        set_description: Some("No se encontraron actualizaciones pendientes."),
+                        set_title: tr("Tu sistema está al día", "Your system is up to date"),
+                        set_description: Some(tr(
+                            "No se encontraron actualizaciones pendientes.",
+                            "No pending updates were found.",
+                        )),
                     },
 
                     gtk::ScrolledWindow {
@@ -372,12 +441,18 @@ impl Component for App {
                     set_width_request: 380,
 
                     gtk::Label {
-                        set_label: "Se requieren permisos de administrador (sudo)",
+                        set_label: tr(
+                            "Se requieren permisos de administrador (sudo)",
+                            "Administrator privileges required (sudo)",
+                        ),
                         add_css_class: "title-3",
                     },
 
                     gtk::Label {
-                        set_label: "Ingresa tu contraseña para actualizar paquetes de Pacman / AUR.",
+                        set_label: tr(
+                            "Ingresa tu contraseña para actualizar paquetes de Pacman / AUR.",
+                            "Enter your password to update Pacman / AUR packages.",
+                        ),
                         add_css_class: "dim-label",
                         set_wrap: true,
                     },
@@ -385,7 +460,7 @@ impl Component for App {
                     #[local_ref]
                     password_entry -> gtk::PasswordEntry {
                         set_show_peek_icon: true,
-                        set_placeholder_text: Some("Contraseña de sudo"),
+                        set_placeholder_text: Some(tr("Contraseña de sudo", "Sudo password")),
                         #[watch]
                         set_sensitive: !model.auth_checking,
                         connect_activate => AppMsg::SubmitPassword,
@@ -406,19 +481,86 @@ impl Component for App {
                         set_halign: gtk::Align::End,
 
                         gtk::Button {
-                            set_label: "Cancelar",
+                            set_label: tr("Cancelar", "Cancel"),
                             #[watch]
                             set_sensitive: !model.auth_checking,
                             connect_clicked => AppMsg::CancelAuth,
                         },
 
                         gtk::Button {
-                            set_label: "Continuar",
+                            set_label: tr("Continuar", "Continue"),
                             add_css_class: "suggested-action",
                             #[watch]
                             set_sensitive: !model.auth_checking,
                             connect_clicked => AppMsg::SubmitPassword,
                         },
+                    },
+                },
+
+                // ==================== VISTA: HISTORIAL ====================
+                gtk::Box {
+                    #[watch]
+                    set_visible: model.mode == ViewMode::History,
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_vexpand: true,
+                    set_spacing: 12,
+                    set_margin_all: 16,
+
+                    gtk::Label {
+                        set_label: tr("Historial de actualizaciones", "Update History"),
+                        set_halign: gtk::Align::Start,
+                        add_css_class: "title-3",
+                    },
+
+                    gtk::ScrolledWindow {
+                        set_vexpand: true,
+                        set_hexpand: true,
+
+                        gtk::TextView {
+                            set_buffer: Some(&model.history_buffer),
+                            set_editable: false,
+                            set_cursor_visible: false,
+                            set_monospace: true,
+                            set_wrap_mode: gtk::WrapMode::WordChar,
+                            set_top_margin: 8,
+                            set_bottom_margin: 8,
+                            set_left_margin: 8,
+                            set_right_margin: 8,
+                        }
+                    },
+                },
+
+                // ==================== VISTA: VISOR DE PKGBUILD ====================
+                gtk::Box {
+                    #[watch]
+                    set_visible: model.mode == ViewMode::Pkgbuild,
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_vexpand: true,
+                    set_spacing: 12,
+                    set_margin_all: 16,
+
+                    gtk::Label {
+                        #[watch]
+                        set_label: &model.pkgbuild_title,
+                        set_halign: gtk::Align::Start,
+                        add_css_class: "title-3",
+                    },
+
+                    gtk::ScrolledWindow {
+                        set_vexpand: true,
+                        set_hexpand: true,
+
+                        gtk::TextView {
+                            set_buffer: Some(&model.pkgbuild_buffer),
+                            set_editable: false,
+                            set_cursor_visible: false,
+                            set_monospace: true,
+                            set_wrap_mode: gtk::WrapMode::None,
+                            set_top_margin: 8,
+                            set_bottom_margin: 8,
+                            set_left_margin: 8,
+                            set_right_margin: 8,
+                        }
                     },
                 },
 
@@ -444,7 +586,6 @@ impl Component for App {
                         set_show_text: true,
                     },
 
-                    // Panel interactivo de paquetes fallidos (Reintentar / Bloquear / Desinstalar)
                     gtk::Box {
                         #[watch]
                         set_visible: model.mode == ViewMode::Finished && !model.failed_packages.is_empty(),
@@ -452,7 +593,10 @@ impl Component for App {
                         set_spacing: 8,
 
                         gtk::Label {
-                            set_label: "Paquetes que fallaron — elige una acción:",
+                            set_label: tr(
+                                "Paquetes que fallaron — elige una acción:",
+                                "Failed packages — choose an action:",
+                            ),
                             set_halign: gtk::Align::Start,
                             add_css_class: "heading",
                             add_css_class: "error",
@@ -496,6 +640,7 @@ impl Component for App {
             .launch(gtk::ListBox::default())
             .forward(sender.input_sender(), |output| match output {
                 PackageRowOutput::Toggled(idx, active) => AppMsg::TogglePackage(idx, active),
+                PackageRowOutput::ViewPkgbuild(name) => AppMsg::ViewPkgbuild(name),
             });
 
         let failed_packages = FactoryVecDeque::builder()
@@ -519,6 +664,7 @@ impl Component for App {
             mode: ViewMode::List,
             scanning: false,
             config: AppConfig::load(),
+            history: UpdateHistory::load(),
             status: managers::detect_managers(),
             errors: Vec::new(),
             packages,
@@ -528,6 +674,9 @@ impl Component for App {
             log_buffer,
             log_view,
             log_scrolled,
+            history_buffer: gtk::TextBuffer::new(None),
+            pkgbuild_title: String::new(),
+            pkgbuild_buffer: gtk::TextBuffer::new(None),
             summary: ExecutionSummary::default(),
             new_release: None,
             password_entry,
@@ -567,6 +716,20 @@ impl Component for App {
                     row.update.selected = active;
                 }
             }
+            AppMsg::ViewPkgbuild(pkg_name) => {
+                self.pkgbuild_title = format!("PKGBUILD — {pkg_name}");
+                self.pkgbuild_buffer.set_text(tr(
+                    "Descargando PKGBUILD desde AUR...",
+                    "Fetching PKGBUILD from AUR...",
+                ));
+                self.mode = ViewMode::Pkgbuild;
+                sender.oneshot_command(async move {
+                    let content = managers::yay::fetch_pkgbuild(&pkg_name)
+                        .await
+                        .map_err(|e| e.to_string());
+                    AppCmd::PkgbuildLoaded { pkg_name, content }
+                });
+            }
             AppMsg::SelectAll => {
                 self.packages.broadcast(PackageRowInput::SetSelected(true));
             }
@@ -596,7 +759,9 @@ impl Component for App {
             AppMsg::SubmitPassword => {
                 let password = self.password_entry.text().to_string();
                 if password.is_empty() {
-                    self.auth_error = Some("Ingresa tu contraseña.".to_string());
+                    self.auth_error = Some(
+                        tr("Ingresa tu contraseña.", "Please enter your password.").to_string(),
+                    );
                     return;
                 }
                 self.auth_checking = true;
@@ -612,8 +777,20 @@ impl Component for App {
                 self.mode = ViewMode::List;
             }
             AppMsg::BackToList => {
+                let should_refresh = self.mode == ViewMode::Finished;
                 self.mode = ViewMode::List;
-                sender.input(AppMsg::Refresh);
+                if should_refresh {
+                    sender.input(AppMsg::Refresh);
+                }
+            }
+            AppMsg::OpenHistory => {
+                self.history = UpdateHistory::load();
+                self.history_buffer.set_text(&self.history.format_text());
+                self.mode = ViewMode::History;
+            }
+            AppMsg::ClearHistory => {
+                let _ = self.history.clear();
+                self.history_buffer.set_text(&self.history.format_text());
             }
             AppMsg::CloseApp => {
                 root.close();
@@ -627,18 +804,23 @@ impl Component for App {
                     return;
                 };
                 self.mode = ViewMode::Updating;
-                self.phase_title = format!("Reintentando {}...", pkg.name);
+                self.phase_title = format!("{} {}...", tr("Reintentando", "Retrying"), pkg.name);
                 let sudo_password = self.sudo_password.clone();
+                let aur_helper = self.aur_helper_bin();
                 sender.command(move |out, _shutdown| async move {
                     let out_clone = out.clone();
-                    let res =
-                        planner::retry_single_package(&pkg, sudo_password.as_deref(), &move |ev| {
+                    let res = planner::retry_single_package(
+                        &pkg,
+                        &aur_helper,
+                        sudo_password.as_deref(),
+                        &move |ev| {
                             let _ = out_clone.send(AppCmd::Runner(ev));
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     let _ = out.send(AppCmd::SingleActionDone {
                         pkg_name: pkg.name,
-                        action: "Reintento",
+                        action: tr("Reintento", "Retry").to_string(),
                         result: res,
                     });
                 });
@@ -653,13 +835,11 @@ impl Component for App {
                 };
                 match self.config.block(&name) {
                     Ok(()) => {
-                        self.append_log(&format!(
-                            "🚫 Paquete '{name}' bloqueado en configuración (no se seleccionará automáticamente)."
-                        ));
+                        self.append_log(&format!("🚫 '{name}' bloqueado en configuración."));
                         self.remove_failed_by_name(&name);
                     }
                     Err(e) => {
-                        self.append_log(&format!("⚠ Error guardando bloqueo para '{name}': {e}"));
+                        self.append_log(&format!("⚠ Error: {e}"));
                     }
                 }
             }
@@ -672,7 +852,7 @@ impl Component for App {
                     return;
                 };
                 self.mode = ViewMode::Updating;
-                self.phase_title = format!("Desinstalando {}...", pkg.name);
+                self.phase_title = format!("{} {}...", tr("Desinstalando", "Uninstalling"), pkg.name);
                 let sudo_password = self.sudo_password.clone();
                 sender.command(move |out, _shutdown| async move {
                     let out_clone = out.clone();
@@ -683,27 +863,62 @@ impl Component for App {
                         .await;
                     let _ = out.send(AppCmd::SingleActionDone {
                         pkg_name: pkg.name,
-                        action: "Desinstalación",
+                        action: tr("Desinstalación", "Uninstall").to_string(),
                         result: res,
                     });
                 });
             }
-            AppMsg::SelfUpdate => {
+            AppMsg::SelfUpdateBinary => {
+                let Some(url) = self
+                    .new_release
+                    .as_ref()
+                    .and_then(|r| r.binary_url.clone())
+                else {
+                    return;
+                };
                 self.mode = ViewMode::Updating;
                 self.progress_fraction = 0.5;
                 self.failed_packages.guard().clear();
                 self.log_buffer.set_text("");
-                self.phase_title = "Actualizando Arch Update Monitor...".to_string();
+                self.phase_title = tr(
+                    "Actualizando desde binario...",
+                    "Updating from prebuilt binary...",
+                )
+                .to_string();
 
                 sender.command(move |out, _shutdown| async move {
                     let out_clone = out.clone();
-                    let res = self_update::run_self_update(&move |ev| {
+                    let res = self_update::run_binary_update(&url, &move |ev| {
                         let _ = out_clone.send(AppCmd::Runner(ev));
                     })
                     .await;
                     let _ = out.send(AppCmd::SingleActionDone {
                         pkg_name: "Arch Update Monitor".to_string(),
-                        action: "Auto-actualización",
+                        action: tr("Actualización de binario", "Binary update").to_string(),
+                        result: res,
+                    });
+                });
+            }
+            AppMsg::SelfUpdateSource => {
+                self.mode = ViewMode::Updating;
+                self.progress_fraction = 0.5;
+                self.failed_packages.guard().clear();
+                self.log_buffer.set_text("");
+                self.phase_title = tr(
+                    "Compilando actualización desde código...",
+                    "Building update from source...",
+                )
+                .to_string();
+
+                sender.command(move |out, _shutdown| async move {
+                    let out_clone = out.clone();
+                    let res = self_update::run_source_update(&move |ev| {
+                        let _ = out_clone.send(AppCmd::Runner(ev));
+                    })
+                    .await;
+                    let _ = out.send(AppCmd::SingleActionDone {
+                        pkg_name: "Arch Update Monitor".to_string(),
+                        action: tr("Actualización de código", "Source update").to_string(),
                         result: res,
                     });
                 });
@@ -729,7 +944,7 @@ impl Component for App {
                     if self.config.is_blocked(&update.name) {
                         update.selected = false;
                         update.warnings.push(WarningKind::Notice(
-                            "Bloqueado por el usuario".to_string(),
+                            tr("Bloqueado por el usuario", "Blocked by user").to_string(),
                         ));
                     }
                     guard.push_back(update);
@@ -737,6 +952,13 @@ impl Component for App {
             }
             AppCmd::ReleaseChecked(release) => {
                 self.new_release = release;
+            }
+            AppCmd::PkgbuildLoaded { pkg_name, content } => {
+                self.pkgbuild_title = format!("PKGBUILD — {pkg_name}");
+                match content {
+                    Ok(text) => self.pkgbuild_buffer.set_text(&text),
+                    Err(err) => self.pkgbuild_buffer.set_text(&format!("Error: {err}")),
+                }
             }
             AppCmd::AuthChecked { password, result } => {
                 self.auth_checking = false;
@@ -759,7 +981,7 @@ impl Component for App {
                     total,
                     title,
                 } => {
-                    self.phase_title = format!("Fase {index}/{total}: {title}");
+                    self.phase_title = format!("{} {index}/{total}: {title}", tr("Fase", "Phase"));
                     if total > 0 {
                         self.progress_fraction = (index.saturating_sub(1) as f64) / (total as f64);
                     }
@@ -770,9 +992,20 @@ impl Component for App {
                 RunnerEvent::Finished(summary) => {
                     self.progress_fraction = 1.0;
                     self.phase_title = format!(
-                        "Completado: {} exitosos, {} fallidos",
+                        "{}: {} {}, {} {}",
+                        tr("Completado", "Completed"),
                         summary.succeeded.len(),
-                        summary.failed.len()
+                        tr("exitosos", "succeeded"),
+                        summary.failed.len(),
+                        tr("fallidos", "failed"),
+                    );
+                    let _ = self.history.record(
+                        summary.succeeded.iter().map(|p| p.name.clone()).collect(),
+                        summary
+                            .failed
+                            .iter()
+                            .map(|f| f.package.name.clone())
+                            .collect(),
                     );
                     {
                         let mut guard = self.failed_packages.guard();
@@ -794,13 +1027,13 @@ impl Component for App {
                 self.mode = ViewMode::Finished;
                 match result {
                     Ok(()) => {
-                        self.append_log(&format!("✔ {action} de '{pkg_name}' completado."));
+                        self.append_log(&format!("✔ {action} ({pkg_name}) OK."));
                         self.remove_failed_by_name(&pkg_name);
-                        self.phase_title = format!("{action} completado: {pkg_name}");
+                        self.phase_title = format!("{action}: {pkg_name}");
                     }
                     Err(err) => {
-                        self.append_log(&format!("✖ Falló {action} de '{pkg_name}': {err}"));
-                        self.phase_title = format!("Error en {action}: {pkg_name}");
+                        self.append_log(&format!("✖ {action} ({pkg_name}): {err}"));
+                        self.phase_title = format!("Error — {action}: {pkg_name}");
                     }
                 }
             }

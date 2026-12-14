@@ -1,4 +1,6 @@
 mod config;
+mod history;
+mod i18n;
 mod managers;
 mod models;
 mod notify;

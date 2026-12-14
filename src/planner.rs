@@ -211,8 +211,12 @@ pub async fn validate_sudo(password: &str) -> Result<(), String> {
 
 /// Ejecuta todas las fases en orden, streameando logs en vivo.
 /// Los paquetes que fallen se difieren al final y se reintentan una vez automáticamente.
-pub async fn execute_plan<F>(phases: Vec<UpdatePhase>, sudo_password: Option<String>, emit: F)
-where
+pub async fn execute_plan<F>(
+    phases: Vec<UpdatePhase>,
+    aur_helper: &str,
+    sudo_password: Option<String>,
+    emit: F,
+) where
     F: Fn(RunnerEvent) + Send + Sync,
 {
     let total_phases = phases.len();
@@ -273,7 +277,7 @@ where
                         "--noconfirm".to_string(),
                         pkg.name.clone(),
                     ];
-                    match run_streaming("yay", &args, None, &emit).await {
+                    match run_streaming(aur_helper, &args, None, &emit).await {
                         Ok(()) => summary.succeeded.push(pkg),
                         Err(err) => {
                             emit(RunnerEvent::LogLine(format!(
@@ -347,7 +351,7 @@ where
                         "--noconfirm".to_string(),
                         pkg.name.clone(),
                     ];
-                    run_streaming("yay", &args, None, &emit).await
+                    run_streaming(aur_helper, &args, None, &emit).await
                 }
                 Source::Flatpak => {
                     let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
@@ -382,6 +386,7 @@ where
 /// Reintenta un único paquete fallido (en AUR usa `--rebuild` para limpiar caché de compilación).
 pub async fn retry_single_package<F>(
     pkg: &PackageUpdate,
+    aur_helper: &str,
     sudo_password: Option<&str>,
     emit: &F,
 ) -> Result<(), String>
@@ -397,7 +402,7 @@ where
             let args = vec![
                 "-S".to_string(),
                 "pacman".to_string(),
-                "-S".to_string(),
+                "-Sy".to_string(),
                 "--needed".to_string(),
                 "--noconfirm".to_string(),
                 pkg.name.clone(),
@@ -414,7 +419,7 @@ where
                 "--noconfirm".to_string(),
                 pkg.name.clone(),
             ];
-            run_streaming("yay", &args, None, emit).await
+            run_streaming(aur_helper, &args, None, emit).await
         }
         Source::Flatpak => {
             let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];

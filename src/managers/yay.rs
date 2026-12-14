@@ -24,14 +24,14 @@ struct AurPackageInfo {
     make_depends: Vec<String>,
 }
 
-/// Consulta actualizaciones estrictamente de AUR usando `yay -Qua`
-/// (excluye paquetes de repositorios oficiales de pacman) y enriquece con AUR RPC v5.
-pub async fn check_updates() -> Result<Vec<PackageUpdate>> {
-    let output = Command::new("yay")
+/// Consulta actualizaciones estrictamente de AUR usando `<helper> -Qua` (`yay` o `paru`)
+/// y enriquece con AUR RPC v5.
+pub async fn check_updates(helper_bin: &str) -> Result<Vec<PackageUpdate>> {
+    let output = Command::new(helper_bin)
         .args(["-Qua"])
         .output()
         .await
-        .context("No se pudo ejecutar yay -Qua")?;
+        .with_context(|| format!("No se pudo ejecutar {helper_bin} -Qua"))?;
 
     let code = output.status.code().unwrap_or(-1);
     if !output.status.success() {
@@ -39,7 +39,7 @@ pub async fn check_updates() -> Result<Vec<PackageUpdate>> {
         if code == 1 && stderr.is_empty() {
             return Ok(Vec::new());
         }
-        anyhow::bail!("Error consultando yay (código {code}): {stderr}");
+        anyhow::bail!("Error consultando {helper_bin} (código {code}): {stderr}");
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -113,4 +113,22 @@ async fn fetch_aur_metadata(updates: &[PackageUpdate]) -> Result<HashMap<String,
         .into_iter()
         .map(|info| (info.name.clone(), info))
         .collect())
+}
+
+/// Descarga el `PKGBUILD` de un paquete desde AUR para que el usuario pueda revisarlo.
+pub async fn fetch_pkgbuild(pkg_name: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+
+    let url = format!("https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h={pkg_name}");
+    let text = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+
+    Ok(text)
 }

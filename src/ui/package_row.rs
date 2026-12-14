@@ -16,6 +16,7 @@ pub enum PackageRowInput {
 #[derive(Debug)]
 pub enum PackageRowOutput {
     Toggled(DynamicIndex, bool),
+    ViewPkgbuild(String),
 }
 
 #[relm4::factory(pub)]
@@ -93,6 +94,16 @@ impl FactoryComponent for PackageRow {
                         },
                         add_css_class: "caption",
                     },
+                },
+
+                gtk::Button {
+                    set_visible: self.update.source == Source::Aur,
+                    set_label: "PKGBUILD",
+                    set_valign: gtk::Align::Center,
+                    add_css_class: "flat",
+                    connect_clicked[sender, name = self.update.name.clone()] => move |_| {
+                        sender.output(PackageRowOutput::ViewPkgbuild(name.clone())).ok();
+                    }
                 },
             }
         }
