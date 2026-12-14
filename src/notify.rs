@@ -1,7 +1,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use notify_rust::{Notification, Timeout};
+use notify_rust::{Hint, Notification, Timeout};
 
 use crate::config::AppConfig;
 use crate::managers;
@@ -63,11 +63,13 @@ pub async fn run_check_once() {
     // en un hilo bloqueante de tokio para no congelar el runtime.
     let _ = tokio::task::spawn_blocking(move || {
         let Ok(handle) = Notification::new()
-            .appname("Update Monitor")
+            .appname("Arch Update Monitor")
             .summary(&summary)
             .body(&body)
             .icon("system-software-update")
+            .hint(Hint::DesktopEntry("arch-update-monitor".to_string()))
             .action("default", "Abrir Update Monitor")
+            .action("open", "Abrir")
             .timeout(Timeout::Never)
             .show()
         else {
@@ -75,7 +77,7 @@ pub async fn run_check_once() {
         };
 
         handle.wait_for_action(|action| {
-            if action == "default" {
+            if action == "default" || action == "open" {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = Command::new(exe).spawn();
                 }
