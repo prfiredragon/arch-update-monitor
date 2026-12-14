@@ -34,6 +34,7 @@ pub struct App {
     progress_fraction: f64,
     log_buffer: gtk::TextBuffer,
     log_view: gtk::TextView,
+    log_scrolled: gtk::ScrolledWindow,
     summary: ExecutionSummary,
     new_release: Option<ReleaseInfo>,
     password_entry: gtk::PasswordEntry,
@@ -116,14 +117,6 @@ impl App {
         let mut end = self.log_buffer.end_iter();
         self.log_buffer.insert(&mut end, line);
         self.log_buffer.insert(&mut end, "\n");
-
-        let end = self.log_buffer.end_iter();
-        let mark = self
-            .log_buffer
-            .mark("end")
-            .unwrap_or_else(|| self.log_buffer.create_mark(Some("end"), &end, false));
-        self.log_buffer.move_mark(&mark, &end);
-        self.log_view.scroll_to_mark(&mark, 0.0, false, 0.0, 1.0);
     }
 
     fn remove_failed_by_name(&mut self, name: &str) {
@@ -457,7 +450,8 @@ impl Component for App {
                         },
                     },
 
-                    gtk::ScrolledWindow {
+                    #[local_ref]
+                    log_scrolled -> gtk::ScrolledWindow {
                         set_vexpand: true,
                         set_hexpand: true,
 
@@ -499,6 +493,11 @@ impl Component for App {
 
         let log_buffer = gtk::TextBuffer::new(None);
         let log_view = gtk::TextView::with_buffer(&log_buffer);
+        let log_scrolled = gtk::ScrolledWindow::new();
+        log_scrolled.vadjustment().connect_changed(|adj| {
+            let bottom = (adj.upper() - adj.page_size()).max(0.0);
+            adj.set_value(bottom);
+        });
         let password_entry = gtk::PasswordEntry::new();
 
         let model = App {
@@ -513,6 +512,7 @@ impl Component for App {
             progress_fraction: 0.0,
             log_buffer,
             log_view,
+            log_scrolled,
             summary: ExecutionSummary::default(),
             new_release: None,
             password_entry,
@@ -524,6 +524,7 @@ impl Component for App {
         let package_list = model.packages.widget();
         let failed_list = model.failed_packages.widget();
         let log_view = &model.log_view;
+        let log_scrolled = &model.log_scrolled;
         let password_entry = &model.password_entry;
         let widgets = view_output!();
 
