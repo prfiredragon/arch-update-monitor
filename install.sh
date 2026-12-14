@@ -8,6 +8,31 @@ BIN_DIR="${HOME}/.local/bin"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 DESKTOP_DIR="${HOME}/.local/share/applications"
 
+install_missing_deps() {
+    if ! command -v pacman >/dev/null 2>&1; then
+        return
+    fi
+
+    local missing=()
+    for pkg in git pkgconf gtk4 libadwaita pacman-contrib; do
+        if ! pacman -Qi "${pkg}" >/dev/null 2>&1; then
+            missing+=("${pkg}")
+        fi
+    done
+
+    # Solo pedir el paquete `rust` si `cargo` no está disponible (evita conflicto con rustup)
+    if ! command -v cargo >/dev/null 2>&1; then
+        missing+=("rust")
+    fi
+
+    if (( ${#missing[@]} > 0 )); then
+        echo "==> Instalando requisitos faltantes: ${missing[*]}"
+        sudo pacman -S --needed --noconfirm "${missing[@]}"
+    fi
+}
+
+install_missing_deps
+
 TMP_DIR=""
 cleanup() {
     if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
