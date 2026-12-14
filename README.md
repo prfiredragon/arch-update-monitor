@@ -34,7 +34,15 @@ sudo pacman -S gtk4 libadwaita pacman-contrib
 
 ## Instalación
 
-### Instalación rápida con `curl`
+### Instalación rápida desde binario precompilado (recomendada, sin compilar)
+
+Descarga el binario ya compilado del último release en GitHub, instala solo las dependencias de ejecución (`gtk4`, `libadwaita`, `pacman-contrib`) y activa el servicio `systemd --user`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/prfiredragon/arch-update-monitor/main/install-bin.sh | bash
+```
+
+### Instalación compilando desde código con `curl`
 
 Instala automáticamente en `~/.local/share/arch-update-monitor`, crea el lanzador `.desktop` y activa el servicio `systemd --user`:
 
@@ -67,6 +75,18 @@ arch-update-monitor --check
 
 # Ejecutar en modo daemon (cada 60 minutos por defecto)
 arch-update-monitor --daemon --interval 60
+```
+
+## Desinstalación
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/prfiredragon/arch-update-monitor/main/uninstall.sh | bash
+```
+
+Para borrar también la configuración e historial (`--purge`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/prfiredragon/arch-update-monitor/main/uninstall.sh | bash -s -- --purge
 ```
 
 ## Configuración
