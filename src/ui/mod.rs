@@ -53,6 +53,7 @@ pub enum AppMsg {
     SubmitPassword,
     CancelAuth,
     BackToList,
+    CloseApp,
     RetryFailed(DynamicIndex),
     BlockFailed(DynamicIndex),
     UninstallFailed(DynamicIndex),
@@ -117,6 +118,12 @@ impl App {
         let mut end = self.log_buffer.end_iter();
         self.log_buffer.insert(&mut end, line);
         self.log_buffer.insert(&mut end, "\n");
+
+        let vadj = self.log_scrolled.vadjustment();
+        gtk::glib::idle_add_local_once(move || {
+            let bottom = (vadj.upper() - vadj.page_size()).max(0.0);
+            vadj.set_value(bottom);
+        });
     }
 
     fn remove_failed_by_name(&mut self, name: &str) {
@@ -196,6 +203,14 @@ impl Component for App {
                         #[watch]
                         set_visible: model.mode == ViewMode::Finished,
                         connect_clicked => AppMsg::BackToList,
+                    },
+
+                    pack_end = &gtk::Button {
+                        set_label: "Cerrar",
+                        add_css_class: "suggested-action",
+                        #[watch]
+                        set_visible: model.mode == ViewMode::Finished,
+                        connect_clicked => AppMsg::CloseApp,
                     },
 
                     pack_end = &gtk::Button {
@@ -536,7 +551,7 @@ impl Component for App {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match msg {
             AppMsg::Refresh => {
                 self.scanning = true;
@@ -599,6 +614,9 @@ impl Component for App {
             AppMsg::BackToList => {
                 self.mode = ViewMode::List;
                 sender.input(AppMsg::Refresh);
+            }
+            AppMsg::CloseApp => {
+                root.close();
             }
             AppMsg::RetryFailed(idx) => {
                 let Some(pkg) = self
@@ -772,6 +790,7 @@ impl Component for App {
                 action,
                 result,
             } => {
+                self.progress_fraction = 1.0;
                 self.mode = ViewMode::Finished;
                 match result {
                     Ok(()) => {

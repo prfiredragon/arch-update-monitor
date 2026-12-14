@@ -65,29 +65,21 @@ where
         "=== Actualizando Arch Update Monitor desde {INSTALL_SCRIPT_URL} ==="
     )));
 
-    let cmd = format!("curl -fsSL {INSTALL_SCRIPT_URL} | bash");
+    let cmd = format!("(curl -fsSL {INSTALL_SCRIPT_URL} | bash) 2>&1");
     let mut child = Command::new("bash")
         .args(["-c", &cmd])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("No se pudo lanzar la auto-actualización: {e}"))?;
 
     let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut last_err = String::new();
+    let mut last_line = String::new();
 
     if let Some(out) = stdout {
         let mut reader = BufReader::new(out).lines();
         while let Ok(Some(line)) = reader.next_line().await {
-            emit(RunnerEvent::LogLine(line));
-        }
-    }
-
-    if let Some(err) = stderr {
-        let mut reader = BufReader::new(err).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            last_err = line.clone();
+            last_line = line.clone();
             emit(RunnerEvent::LogLine(line));
         }
     }
@@ -104,10 +96,10 @@ where
         Ok(())
     } else {
         let code = status.code().unwrap_or(-1);
-        if last_err.is_empty() {
+        if last_line.is_empty() {
             Err(format!("Falló con código {code}"))
         } else {
-            Err(format!("Código {code}: {last_err}"))
+            Err(format!("Código {code}: {last_line}"))
         }
     }
 }
