@@ -15,13 +15,11 @@ const INSTALL_SCRIPT_URL: &str =
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub version: String,
-    pub html_url: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
-    html_url: String,
 }
 
 /// Consulta el último release en GitHub y devuelve `Some(ReleaseInfo)` si existe
@@ -43,10 +41,7 @@ pub async fn check_latest_release() -> Option<ReleaseInfo> {
     let current = env!("CARGO_PKG_VERSION");
 
     if is_newer(&latest, current) {
-        Some(ReleaseInfo {
-            version: latest,
-            html_url: release.html_url,
-        })
+        Some(ReleaseInfo { version: latest })
     } else {
         None
     }
