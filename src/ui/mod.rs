@@ -47,6 +47,7 @@ pub enum AppMsg {
     RetryFailed(DynamicIndex),
     BlockFailed(DynamicIndex),
     UninstallFailed(DynamicIndex),
+    SelfUpdate,
 }
 
 #[derive(Debug)]
@@ -171,6 +172,8 @@ impl Component for App {
                     gtk::Box {
                         #[watch]
                         set_visible: model.new_release.is_some(),
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
                         set_margin_start: 16,
                         set_margin_end: 16,
                         set_margin_top: 8,
@@ -180,13 +183,19 @@ impl Component for App {
                             set_label: &model
                                 .new_release
                                 .as_ref()
-                                .map(|r| format!("⬆ Nueva versión de Update Monitor disponible: v{} ({})", r.version, r.html_url))
+                                .map(|r| format!("⬆ Nueva versión de Update Monitor disponible: v{}", r.version))
                                 .unwrap_or_default(),
                             set_wrap: true,
-                            set_selectable: true,
+                            set_hexpand: true,
                             set_halign: gtk::Align::Start,
                             add_css_class: "accent",
                             add_css_class: "caption",
+                        },
+
+                        gtk::Button {
+                            set_label: "Actualizar app",
+                            add_css_class: "suggested-action",
+                            connect_clicked => AppMsg::SelfUpdate,
                         },
                     },
 
@@ -518,6 +527,26 @@ impl Component for App {
                     let _ = out.send(AppCmd::SingleActionDone {
                         pkg_name: pkg.name,
                         action: "Desinstalación",
+                        result: res,
+                    });
+                });
+            }
+            AppMsg::SelfUpdate => {
+                self.mode = ViewMode::Updating;
+                self.progress_fraction = 0.5;
+                self.failed_packages.guard().clear();
+                self.log_buffer.set_text("");
+                self.phase_title = "Actualizando Arch Update Monitor...".to_string();
+
+                sender.command(move |out, _shutdown| async move {
+                    let out_clone = out.clone();
+                    let res = self_update::run_self_update(&move |ev| {
+                        let _ = out_clone.send(AppCmd::Runner(ev));
+                    })
+                    .await;
+                    let _ = out.send(AppCmd::SingleActionDone {
+                        pkg_name: "Arch Update Monitor".to_string(),
+                        action: "Auto-actualización",
                         result: res,
                     });
                 });
