@@ -3,7 +3,7 @@ use std::process::Stdio;
 
 use petgraph::algo::toposort;
 use petgraph::graph::DiGraph;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::models::{PackageUpdate, Source};
@@ -181,15 +181,44 @@ fn build_aur_layers(aur_pkgs: Vec<PackageUpdate>) -> Vec<Vec<PackageUpdate>> {
     layers.into_iter().filter(|l| !l.is_empty()).collect()
 }
 
+/// Valida la contraseña de sudo y refresca el timestamp de sudo para que `yay` y `pacman`
+/// no pidan contraseña interactiva en TTY.
+pub async fn validate_sudo(password: &str) -> Result<(), String> {
+    let mut child = Command::new("sudo")
+        .args(["-S", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("No se pudo ejecutar sudo: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{password}\n").as_bytes()).await;
+        let _ = stdin.flush().await;
+    }
+
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("Error verificando sudo: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("Contraseña de sudo incorrecta o usuario sin permisos.".to_string())
+    }
+}
+
 /// Ejecuta todas las fases en orden, streameando logs en vivo.
 /// Los paquetes que fallen se difieren al final y se reintentan una vez automáticamente.
-pub async fn execute_plan<F>(phases: Vec<UpdatePhase>, emit: F)
+pub async fn execute_plan<F>(phases: Vec<UpdatePhase>, sudo_password: Option<String>, emit: F)
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
     let total_phases = phases.len();
     let mut summary = ExecutionSummary::default();
     let mut deferred: Vec<PackageUpdate> = Vec::new();
+    let pwd = sudo_password.as_deref();
 
     for (idx, phase) in phases.into_iter().enumerate() {
         emit(RunnerEvent::PhaseStarted {
@@ -208,6 +237,7 @@ where
             Source::Pacman => {
                 let names: Vec<String> = phase.packages.iter().map(|p| p.name.clone()).collect();
                 let mut args = vec![
+                    "-S".to_string(),
                     "pacman".to_string(),
                     "-S".to_string(),
                     "--needed".to_string(),
@@ -215,7 +245,7 @@ where
                 ];
                 args.extend(names);
 
-                match run_streaming("pkexec", &args, &emit).await {
+                match run_streaming("sudo", &args, pwd, &emit).await {
                     Ok(()) => summary.succeeded.extend(phase.packages),
                     Err(err) => {
                         emit(RunnerEvent::LogLine(format!(
@@ -226,6 +256,10 @@ where
                 }
             }
             Source::Aur => {
+                // Refrescar timestamp de sudo antes de AUR para que yay no pida TTY
+                if let Some(p) = pwd {
+                    let _ = validate_sudo(p).await;
+                }
                 // En AUR instalamos paquete por paquete dentro de la capa para aislar fallos
                 // y no abortar el resto de paquetes independientes.
                 for pkg in phase.packages {
@@ -239,7 +273,7 @@ where
                         "--noconfirm".to_string(),
                         pkg.name.clone(),
                     ];
-                    match run_streaming("yay", &args, &emit).await {
+                    match run_streaming("yay", &args, None, &emit).await {
                         Ok(()) => summary.succeeded.push(pkg),
                         Err(err) => {
                             emit(RunnerEvent::LogLine(format!(
@@ -258,7 +292,7 @@ where
                         pkg.name
                     )));
                     let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
-                    match run_streaming("flatpak", &args, &emit).await {
+                    match run_streaming("flatpak", &args, None, &emit).await {
                         Ok(()) => summary.succeeded.push(pkg),
                         Err(err) => {
                             emit(RunnerEvent::LogLine(format!(
@@ -294,26 +328,30 @@ where
             let res = match pkg.source {
                 Source::Pacman => {
                     let args = vec![
+                        "-S".to_string(),
                         "pacman".to_string(),
                         "-S".to_string(),
                         "--needed".to_string(),
                         "--noconfirm".to_string(),
                         pkg.name.clone(),
                     ];
-                    run_streaming("pkexec", &args, &emit).await
+                    run_streaming("sudo", &args, pwd, &emit).await
                 }
                 Source::Aur => {
+                    if let Some(p) = pwd {
+                        let _ = validate_sudo(p).await;
+                    }
                     let args = vec![
                         "-S".to_string(),
                         "--needed".to_string(),
                         "--noconfirm".to_string(),
                         pkg.name.clone(),
                     ];
-                    run_streaming("yay", &args, &emit).await
+                    run_streaming("yay", &args, None, &emit).await
                 }
                 Source::Flatpak => {
                     let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
-                    run_streaming("flatpak", &args, &emit).await
+                    run_streaming("flatpak", &args, None, &emit).await
                 }
             };
 
@@ -342,7 +380,11 @@ where
 }
 
 /// Reintenta un único paquete fallido (en AUR usa `--rebuild` para limpiar caché de compilación).
-pub async fn retry_single_package<F>(pkg: &PackageUpdate, emit: &F) -> Result<(), String>
+pub async fn retry_single_package<F>(
+    pkg: &PackageUpdate,
+    sudo_password: Option<&str>,
+    emit: &F,
+) -> Result<(), String>
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
@@ -353,32 +395,40 @@ where
     match pkg.source {
         Source::Pacman => {
             let args = vec![
+                "-S".to_string(),
                 "pacman".to_string(),
                 "-S".to_string(),
                 "--needed".to_string(),
                 "--noconfirm".to_string(),
                 pkg.name.clone(),
             ];
-            run_streaming("pkexec", &args, emit).await
+            run_streaming("sudo", &args, sudo_password, emit).await
         }
         Source::Aur => {
+            if let Some(p) = sudo_password {
+                let _ = validate_sudo(p).await;
+            }
             let args = vec![
                 "-S".to_string(),
                 "--rebuild".to_string(),
                 "--noconfirm".to_string(),
                 pkg.name.clone(),
             ];
-            run_streaming("yay", &args, emit).await
+            run_streaming("yay", &args, None, emit).await
         }
         Source::Flatpak => {
             let args = vec!["update".to_string(), "-y".to_string(), pkg.name.clone()];
-            run_streaming("flatpak", &args, emit).await
+            run_streaming("flatpak", &args, None, emit).await
         }
     }
 }
 
 /// Desinstala un paquete del sistema (pacman -Rns para Pacman/AUR o flatpak uninstall para Flatpak).
-pub async fn uninstall_package<F>(pkg: &PackageUpdate, emit: &F) -> Result<(), String>
+pub async fn uninstall_package<F>(
+    pkg: &PackageUpdate,
+    sudo_password: Option<&str>,
+    emit: &F,
+) -> Result<(), String>
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
@@ -389,21 +439,27 @@ where
     match pkg.source {
         Source::Pacman | Source::Aur => {
             let args = vec![
+                "-S".to_string(),
                 "pacman".to_string(),
                 "-Rns".to_string(),
                 "--noconfirm".to_string(),
                 pkg.name.clone(),
             ];
-            run_streaming("pkexec", &args, emit).await
+            run_streaming("sudo", &args, sudo_password, emit).await
         }
         Source::Flatpak => {
             let args = vec!["uninstall".to_string(), "-y".to_string(), pkg.name.clone()];
-            run_streaming("flatpak", &args, emit).await
+            run_streaming("flatpak", &args, None, emit).await
         }
     }
 }
 
-async fn run_streaming<F>(program: &str, args: &[String], emit: &F) -> Result<(), String>
+async fn run_streaming<F>(
+    program: &str,
+    args: &[String],
+    stdin_password: Option<&str>,
+    emit: &F,
+) -> Result<(), String>
 where
     F: Fn(RunnerEvent) + Send + Sync,
 {
@@ -412,12 +468,22 @@ where
         args.join(" ")
     )));
 
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_password.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("No se pudo lanzar '{program}': {e}"))?;
+
+    if let Some(pwd) = stdin_password {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(format!("{pwd}\n").as_bytes()).await;
+            let _ = stdin.flush().await;
+        }
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -434,8 +500,11 @@ where
     if let Some(err) = stderr {
         let mut reader = BufReader::new(err).lines();
         while let Ok(Some(line)) = reader.next_line().await {
-            last_error = line.clone();
-            emit(RunnerEvent::LogLine(format!("[stderr] {line}")));
+            // Filtrar el prompt de contraseña de sudo -S si aparece en stderr
+            if !line.trim().starts_with("[sudo]") {
+                last_error = line.clone();
+                emit(RunnerEvent::LogLine(format!("[stderr] {line}")));
+            }
         }
     }
 

@@ -8,7 +8,7 @@ use relm4::prelude::*;
 
 use crate::config::AppConfig;
 use crate::managers;
-use crate::models::{ManagerStatus, PackageUpdate, ScanResult, WarningKind};
+use crate::models::{ManagerStatus, PackageUpdate, ScanResult, Source, WarningKind};
 use crate::planner::{self, ExecutionSummary, RunnerEvent};
 use crate::self_update::{self, ReleaseInfo};
 use crate::ui::failed_row::{FailedRow, FailedRowOutput};
@@ -17,6 +17,7 @@ use crate::ui::package_row::{PackageRow, PackageRowInput, PackageRowOutput};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     List,
+    Auth,
     Updating,
     Finished,
 }
@@ -32,8 +33,13 @@ pub struct App {
     phase_title: String,
     progress_fraction: f64,
     log_buffer: gtk::TextBuffer,
+    log_view: gtk::TextView,
     summary: ExecutionSummary,
     new_release: Option<ReleaseInfo>,
+    password_entry: gtk::PasswordEntry,
+    auth_error: Option<String>,
+    auth_checking: bool,
+    sudo_password: Option<String>,
 }
 
 #[derive(Debug)]
@@ -43,6 +49,8 @@ pub enum AppMsg {
     SelectAll,
     DeselectAll,
     UpdateSelected,
+    SubmitPassword,
+    CancelAuth,
     BackToList,
     RetryFailed(DynamicIndex),
     BlockFailed(DynamicIndex),
@@ -54,6 +62,10 @@ pub enum AppMsg {
 pub enum AppCmd {
     ScanCompleted(ScanResult),
     ReleaseChecked(Option<ReleaseInfo>),
+    AuthChecked {
+        password: String,
+        result: Result<(), String>,
+    },
     Runner(RunnerEvent),
     SingleActionDone {
         pkg_name: String,
@@ -104,6 +116,14 @@ impl App {
         let mut end = self.log_buffer.end_iter();
         self.log_buffer.insert(&mut end, line);
         self.log_buffer.insert(&mut end, "\n");
+
+        let end = self.log_buffer.end_iter();
+        let mark = self
+            .log_buffer
+            .mark("end")
+            .unwrap_or_else(|| self.log_buffer.create_mark(Some("end"), &end, false));
+        self.log_buffer.move_mark(&mark, &end);
+        self.log_view.scroll_to_mark(&mark, 0.0, false, 0.0, 1.0);
     }
 
     fn remove_failed_by_name(&mut self, name: &str) {
@@ -112,6 +132,41 @@ impl App {
         if let Some(pos) = pos {
             guard.remove(pos);
         }
+    }
+
+    fn start_update_execution(&mut self, sender: ComponentSender<Self>) {
+        let selected = self.selected_packages();
+        if selected.is_empty() {
+            self.mode = ViewMode::List;
+            return;
+        }
+
+        let phases = planner::build_plan(selected);
+        self.mode = ViewMode::Updating;
+        self.progress_fraction = 0.0;
+        self.summary = ExecutionSummary::default();
+        self.failed_packages.guard().clear();
+        self.log_buffer.set_text("");
+        self.phase_title = format!("Preparando {} fase(s)...", phases.len());
+
+        self.append_log(&format!("Plan generado con {} fase(s):", phases.len()));
+        for (i, p) in phases.iter().enumerate() {
+            let names = p
+                .packages
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.append_log(&format!("  {}. {} -> [{}]", i + 1, p.title, names));
+        }
+
+        let sudo_password = self.sudo_password.clone();
+        sender.command(move |out, _shutdown| async move {
+            planner::execute_plan(phases, sudo_password, move |event| {
+                let _ = out.send(AppCmd::Runner(event));
+            })
+            .await;
+        });
     }
 }
 
@@ -297,10 +352,72 @@ impl Component for App {
                     },
                 },
 
+                // ==================== VISTA: AUTENTICACIÓN SUDO ====================
+                gtk::Box {
+                    #[watch]
+                    set_visible: model.mode == ViewMode::Auth,
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_valign: gtk::Align::Center,
+                    set_halign: gtk::Align::Center,
+                    set_vexpand: true,
+                    set_spacing: 14,
+                    set_width_request: 380,
+
+                    gtk::Label {
+                        set_label: "Se requieren permisos de administrador (sudo)",
+                        add_css_class: "title-3",
+                    },
+
+                    gtk::Label {
+                        set_label: "Ingresa tu contraseña para actualizar paquetes de Pacman / AUR.",
+                        add_css_class: "dim-label",
+                        set_wrap: true,
+                    },
+
+                    #[local_ref]
+                    password_entry -> gtk::PasswordEntry {
+                        set_show_peek_icon: true,
+                        set_placeholder_text: Some("Contraseña de sudo"),
+                        #[watch]
+                        set_sensitive: !model.auth_checking,
+                        connect_activate => AppMsg::SubmitPassword,
+                    },
+
+                    gtk::Label {
+                        #[watch]
+                        set_visible: model.auth_error.is_some(),
+                        #[watch]
+                        set_label: model.auth_error.as_deref().unwrap_or(""),
+                        add_css_class: "error",
+                        add_css_class: "caption",
+                    },
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 10,
+                        set_halign: gtk::Align::End,
+
+                        gtk::Button {
+                            set_label: "Cancelar",
+                            #[watch]
+                            set_sensitive: !model.auth_checking,
+                            connect_clicked => AppMsg::CancelAuth,
+                        },
+
+                        gtk::Button {
+                            set_label: "Continuar",
+                            add_css_class: "suggested-action",
+                            #[watch]
+                            set_sensitive: !model.auth_checking,
+                            connect_clicked => AppMsg::SubmitPassword,
+                        },
+                    },
+                },
+
                 // ==================== VISTA: PROGRESO, LOGS Y FALLOS ====================
                 gtk::Box {
                     #[watch]
-                    set_visible: model.mode != ViewMode::List,
+                    set_visible: model.mode == ViewMode::Updating || model.mode == ViewMode::Finished,
                     set_orientation: gtk::Orientation::Vertical,
                     set_vexpand: true,
                     set_spacing: 12,
@@ -344,8 +461,8 @@ impl Component for App {
                         set_vexpand: true,
                         set_hexpand: true,
 
-                        gtk::TextView {
-                            set_buffer: Some(&model.log_buffer),
+                        #[local_ref]
+                        log_view -> gtk::TextView {
                             set_editable: false,
                             set_cursor_visible: false,
                             set_monospace: true,
@@ -380,6 +497,10 @@ impl Component for App {
                 FailedRowOutput::Uninstall(idx) => AppMsg::UninstallFailed(idx),
             });
 
+        let log_buffer = gtk::TextBuffer::new(None);
+        let log_view = gtk::TextView::with_buffer(&log_buffer);
+        let password_entry = gtk::PasswordEntry::new();
+
         let model = App {
             mode: ViewMode::List,
             scanning: false,
@@ -390,13 +511,20 @@ impl Component for App {
             failed_packages,
             phase_title: String::new(),
             progress_fraction: 0.0,
-            log_buffer: gtk::TextBuffer::new(None),
+            log_buffer,
+            log_view,
             summary: ExecutionSummary::default(),
             new_release: None,
+            password_entry,
+            auth_error: None,
+            auth_checking: false,
+            sudo_password: None,
         };
 
         let package_list = model.packages.widget();
         let failed_list = model.failed_packages.widget();
+        let log_view = &model.log_view;
+        let password_entry = &model.password_entry;
         let widgets = view_output!();
 
         sender.input(AppMsg::Refresh);
@@ -435,31 +563,37 @@ impl Component for App {
                     return;
                 }
 
-                let phases = planner::build_plan(selected);
-                self.mode = ViewMode::Updating;
-                self.progress_fraction = 0.0;
-                self.summary = ExecutionSummary::default();
-                self.failed_packages.guard().clear();
-                self.log_buffer.set_text("");
-                self.phase_title = format!("Preparando {} fase(s)...", phases.len());
+                let needs_sudo = selected
+                    .iter()
+                    .any(|p| matches!(p.source, Source::Pacman | Source::Aur));
 
-                self.append_log(&format!("Plan generado con {} fase(s):", phases.len()));
-                for (i, p) in phases.iter().enumerate() {
-                    let names = p
-                        .packages
-                        .iter()
-                        .map(|pkg| pkg.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    self.append_log(&format!("  {}. {} -> [{}]", i + 1, p.title, names));
+                if needs_sudo && self.sudo_password.is_none() {
+                    self.auth_error = None;
+                    self.auth_checking = false;
+                    self.password_entry.set_text("");
+                    self.mode = ViewMode::Auth;
+                    self.password_entry.grab_focus();
+                } else {
+                    self.start_update_execution(sender);
                 }
-
-                sender.command(|out, _shutdown| async move {
-                    planner::execute_plan(phases, move |event| {
-                        let _ = out.send(AppCmd::Runner(event));
-                    })
-                    .await;
+            }
+            AppMsg::SubmitPassword => {
+                let password = self.password_entry.text().to_string();
+                if password.is_empty() {
+                    self.auth_error = Some("Ingresa tu contraseña.".to_string());
+                    return;
+                }
+                self.auth_checking = true;
+                self.auth_error = None;
+                sender.oneshot_command(async move {
+                    let result = planner::validate_sudo(&password).await;
+                    AppCmd::AuthChecked { password, result }
                 });
+            }
+            AppMsg::CancelAuth => {
+                self.password_entry.set_text("");
+                self.auth_error = None;
+                self.mode = ViewMode::List;
             }
             AppMsg::BackToList => {
                 self.mode = ViewMode::List;
@@ -475,12 +609,14 @@ impl Component for App {
                 };
                 self.mode = ViewMode::Updating;
                 self.phase_title = format!("Reintentando {}...", pkg.name);
+                let sudo_password = self.sudo_password.clone();
                 sender.command(move |out, _shutdown| async move {
                     let out_clone = out.clone();
-                    let res = planner::retry_single_package(&pkg, &move |ev| {
-                        let _ = out_clone.send(AppCmd::Runner(ev));
-                    })
-                    .await;
+                    let res =
+                        planner::retry_single_package(&pkg, sudo_password.as_deref(), &move |ev| {
+                            let _ = out_clone.send(AppCmd::Runner(ev));
+                        })
+                        .await;
                     let _ = out.send(AppCmd::SingleActionDone {
                         pkg_name: pkg.name,
                         action: "Reintento",
@@ -518,12 +654,14 @@ impl Component for App {
                 };
                 self.mode = ViewMode::Updating;
                 self.phase_title = format!("Desinstalando {}...", pkg.name);
+                let sudo_password = self.sudo_password.clone();
                 sender.command(move |out, _shutdown| async move {
                     let out_clone = out.clone();
-                    let res = planner::uninstall_package(&pkg, &move |ev| {
-                        let _ = out_clone.send(AppCmd::Runner(ev));
-                    })
-                    .await;
+                    let res =
+                        planner::uninstall_package(&pkg, sudo_password.as_deref(), &move |ev| {
+                            let _ = out_clone.send(AppCmd::Runner(ev));
+                        })
+                        .await;
                     let _ = out.send(AppCmd::SingleActionDone {
                         pkg_name: pkg.name,
                         action: "Desinstalación",
@@ -557,7 +695,7 @@ impl Component for App {
     fn update_cmd(
         &mut self,
         msg: Self::CommandOutput,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
         _root: &Self::Root,
     ) {
         match msg {
@@ -580,6 +718,21 @@ impl Component for App {
             }
             AppCmd::ReleaseChecked(release) => {
                 self.new_release = release;
+            }
+            AppCmd::AuthChecked { password, result } => {
+                self.auth_checking = false;
+                match result {
+                    Ok(()) => {
+                        self.password_entry.set_text("");
+                        self.sudo_password = Some(password);
+                        self.start_update_execution(sender);
+                    }
+                    Err(err) => {
+                        self.auth_error = Some(err);
+                        self.password_entry.set_text("");
+                        self.password_entry.grab_focus();
+                    }
+                }
             }
             AppCmd::Runner(event) => match event {
                 RunnerEvent::PhaseStarted {
