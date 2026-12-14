@@ -88,7 +88,7 @@ where
         let mut reader = BufReader::new(err).lines();
         while let Ok(Some(line)) = reader.next_line().await {
             last_err = line.clone();
-            emit(RunnerEvent::LogLine(format!("[stderr] {line}")));
+            emit(RunnerEvent::LogLine(line));
         }
     }
 

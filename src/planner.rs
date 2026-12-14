@@ -239,7 +239,7 @@ where
                 let mut args = vec![
                     "-S".to_string(),
                     "pacman".to_string(),
-                    "-S".to_string(),
+                    "-Sy".to_string(),
                     "--needed".to_string(),
                     "--noconfirm".to_string(),
                 ];
@@ -503,7 +503,7 @@ where
             // Filtrar el prompt de contraseña de sudo -S si aparece en stderr
             if !line.trim().starts_with("[sudo]") {
                 last_error = line.clone();
-                emit(RunnerEvent::LogLine(format!("[stderr] {line}")));
+                emit(RunnerEvent::LogLine(line));
             }
         }
     }

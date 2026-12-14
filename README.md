@@ -2,6 +2,8 @@
 
 Aplicación de escritorio en **Rust** (GTK4 + Libadwaita con **Relm4**) para gestionar actualizaciones de **Pacman**, **AUR (`yay`)** y **Flatpak** en Arch Linux con soporte nativo para notificaciones interactivas en **Wayland**.
 
+![Arch Update Monitor](assets/screenshot.jpg)
+
 ## Características
 
 - **Detección automática de gestores:** Verifica si `pacman` (`checkupdates` / `pacman -Qu`), `yay` (`yay -Qua`, solo AUR sin duplicar pacman) y `flatpak` están instalados.
