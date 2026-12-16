@@ -286,22 +286,22 @@ pub async fn execute_plan<F>(
                 }
             }
             Source::Aur => {
-                // Refrescar timestamp de sudo antes de AUR para que yay/paru no pida TTY
-                if let Some(p) = pwd {
-                    let _ = validate_sudo(p).await;
-                }
                 for pkg in phase.packages {
                     emit(RunnerEvent::LogLine(format!(
                         "\n→ AUR ({aur_helper}): {}",
                         pkg.name
                     )));
-                    let args = vec![
+                    let mut args = vec![
                         "-S".to_string(),
                         "--needed".to_string(),
                         "--noconfirm".to_string(),
-                        pkg.name.clone(),
                     ];
-                    match run_streaming(aur_helper, &args, None, &emit).await {
+                    if pwd.is_some() {
+                        args.push("--sudoflags".to_string());
+                        args.push("-A".to_string());
+                    }
+                    args.push(pkg.name.clone());
+                    match run_streaming_with_askpass(aur_helper, &args, pwd, &emit).await {
                         Ok(()) => summary.succeeded.push(pkg),
                         Err(err) => {
                             emit(RunnerEvent::LogLine(format!(
@@ -378,16 +378,17 @@ pub async fn execute_plan<F>(
                     run_streaming("sudo", &args, pwd, &emit).await
                 }
                 Source::Aur => {
-                    if let Some(p) = pwd {
-                        let _ = validate_sudo(p).await;
-                    }
-                    let args = vec![
+                    let mut args = vec![
                         "-S".to_string(),
                         "--needed".to_string(),
                         "--noconfirm".to_string(),
-                        pkg.name.clone(),
                     ];
-                    run_streaming(aur_helper, &args, None, &emit).await
+                    if pwd.is_some() {
+                        args.push("--sudoflags".to_string());
+                        args.push("-A".to_string());
+                    }
+                    args.push(pkg.name.clone());
+                    run_streaming_with_askpass(aur_helper, &args, pwd, &emit).await
                 }
                 Source::Flatpak => {
                     let args = vec!["update".to_string(), "-y".to_string(), target.clone()];
@@ -448,16 +449,17 @@ where
             run_streaming("sudo", &args, sudo_password, emit).await
         }
         Source::Aur => {
-            if let Some(p) = sudo_password {
-                let _ = validate_sudo(p).await;
-            }
-            let args = vec![
+            let mut args = vec![
                 "-S".to_string(),
                 "--rebuild".to_string(),
                 "--noconfirm".to_string(),
-                pkg.name.clone(),
             ];
-            run_streaming(aur_helper, &args, None, emit).await
+            if sudo_password.is_some() {
+                args.push("--sudoflags".to_string());
+                args.push("-A".to_string());
+            }
+            args.push(pkg.name.clone());
+            run_streaming_with_askpass(aur_helper, &args, sudo_password, emit).await
         }
         Source::Flatpak => {
             let args = vec!["update".to_string(), "-y".to_string(), target];
@@ -499,12 +501,62 @@ where
     }
 }
 
-/// Ejecuta un proceso leyendo `stdout` y `stderr` de forma concurrente para evitar deadlocks
-/// por llenado de pipe y mostrar la salida en tiempo real.
+/// Ejecuta un helper de AUR (`yay`/`paru`) configurando `SUDO_ASKPASS` temporalmente
+/// para que `sudo -A` reciba la contraseña sin necesitar TTY, sin importar cuánto tarde la compilación.
+async fn run_streaming_with_askpass<F>(
+    program: &str,
+    args: &[String],
+    sudo_password: Option<&str>,
+    emit: &F,
+) -> Result<(), String>
+where
+    F: Fn(RunnerEvent) + Send + Sync,
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut askpass_path: Option<std::path::PathBuf> = None;
+    let mut extra_env: Vec<(&str, String)> = Vec::new();
+
+    if let Some(pwd) = sudo_password {
+        let path = std::env::temp_dir().join(format!("aum_askpass_{}.sh", std::process::id()));
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$AUM_SUDO_PW\"\n";
+        if std::fs::write(&path, script).is_ok()
+            && std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).is_ok()
+        {
+            extra_env.push(("SUDO_ASKPASS", path.to_string_lossy().to_string()));
+            extra_env.push(("AUM_SUDO_PW", pwd.to_string()));
+            askpass_path = Some(path);
+        }
+    }
+
+    let res = run_streaming_inner(program, args, None, &extra_env, emit).await;
+
+    if let Some(path) = askpass_path {
+        let _ = std::fs::remove_file(path);
+    }
+
+    res
+}
+
 async fn run_streaming<F>(
     program: &str,
     args: &[String],
     stdin_password: Option<&str>,
+    emit: &F,
+) -> Result<(), String>
+where
+    F: Fn(RunnerEvent) + Send + Sync,
+{
+    run_streaming_inner(program, args, stdin_password, &[], emit).await
+}
+
+/// Ejecuta un proceso leyendo `stdout` y `stderr` de forma concurrente para evitar deadlocks
+/// por llenado de pipe y mostrar la salida en tiempo real.
+async fn run_streaming_inner<F>(
+    program: &str,
+    args: &[String],
+    stdin_password: Option<&str>,
+    extra_env: &[(&str, String)],
     emit: &F,
 ) -> Result<(), String>
 where
@@ -517,6 +569,9 @@ where
 
     let mut cmd = Command::new(program);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     if stdin_password.is_some() {
         cmd.stdin(Stdio::piped());
     }
