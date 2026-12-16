@@ -65,6 +65,7 @@ pub enum AppMsg {
     OpenHistory,
     ClearHistory,
     CloseApp,
+    RetryAllFailed,
     RetryFailed(DynamicIndex),
     BlockFailed(DynamicIndex),
     UninstallFailed(DynamicIndex),
@@ -594,14 +595,26 @@ impl Component for App {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 8,
 
-                        gtk::Label {
-                            set_label: tr(
-                                "Paquetes que fallaron — elige una acción:",
-                                "Failed packages — choose an action:",
-                            ),
-                            set_halign: gtk::Align::Start,
-                            add_css_class: "heading",
-                            add_css_class: "error",
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Label {
+                                set_label: tr(
+                                    "Paquetes que fallaron — elige una acción:",
+                                    "Failed packages — choose an action:",
+                                ),
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                                add_css_class: "heading",
+                                add_css_class: "error",
+                            },
+
+                            gtk::Button {
+                                set_label: tr("Reintentar todos", "Retry all"),
+                                add_css_class: "suggested-action",
+                                connect_clicked => AppMsg::RetryAllFailed,
+                            },
                         },
 
                         #[local_ref]
@@ -796,6 +809,36 @@ impl Component for App {
             }
             AppMsg::CloseApp => {
                 root.close();
+            }
+            AppMsg::RetryAllFailed => {
+                let failed: Vec<PackageUpdate> = self
+                    .failed_packages
+                    .iter()
+                    .map(|r| r.failed.package.clone())
+                    .collect();
+                if failed.is_empty() {
+                    return;
+                }
+
+                let phases = planner::build_plan(failed);
+                self.mode = ViewMode::Updating;
+                self.progress_fraction = 0.0;
+                self.summary = ExecutionSummary::default();
+                self.failed_packages.guard().clear();
+                self.phase_title = format!(
+                    "{} ({})...",
+                    tr("Reintentando todos", "Retrying all"),
+                    phases.len()
+                );
+
+                let sudo_password = self.sudo_password.clone();
+                let aur_helper = self.aur_helper_bin();
+                sender.command(move |out, _shutdown| async move {
+                    planner::execute_plan(phases, &aur_helper, sudo_password, move |event| {
+                        let _ = out.send(AppCmd::Runner(event));
+                    })
+                    .await;
+                });
             }
             AppMsg::RetryFailed(idx) => {
                 let Some(pkg) = self
