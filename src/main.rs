@@ -35,7 +35,7 @@ fn main() {
 
     if args.iter().any(|a| a == "--check") {
         let rt = tokio::runtime::Runtime::new().expect("No se pudo iniciar Tokio");
-        rt.block_on(notify::run_check_once());
+        rt.block_on(notify::run_check_once(true));
         return;
     }
 

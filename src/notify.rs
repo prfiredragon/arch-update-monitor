@@ -10,7 +10,7 @@ use crate::models::Source;
 
 /// Ejecuta un escaneo único y, si hay actualizaciones no bloqueadas,
 /// envía una notificación en Wayland (D-Bus) que abre la GUI al hacer clic.
-pub async fn run_check_once() {
+pub async fn run_check_once(wait_for_click: bool) {
     let config = AppConfig::load();
     let result = managers::scan_all().await;
 
@@ -70,7 +70,7 @@ pub async fn run_check_once() {
         actionable.len()
     );
 
-    let _ = tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         let Ok(handle) = Notification::new()
             .appname("Arch Update Monitor")
             .summary(&summary)
@@ -95,15 +95,18 @@ pub async fn run_check_once() {
                 let _ = Command::new(exe).spawn();
             }
         });
-    })
-    .await;
+    });
+
+    if wait_for_click {
+        let _ = task.await;
+    }
 }
 
 /// Modo daemon para `systemd --user`: revisa actualizaciones cada `interval_mins` minutos.
 pub async fn run_daemon(interval_mins: u64) {
     let interval = Duration::from_secs(interval_mins.max(1) * 60);
     loop {
-        run_check_once().await;
+        run_check_once(false).await;
         tokio::time::sleep(interval).await;
     }
 }
